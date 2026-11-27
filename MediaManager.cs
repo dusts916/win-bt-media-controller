@@ -22,7 +22,7 @@ namespace MediaController
         public string SourceApp { get; set; } = "";
     }
 
-    public class MediaManager
+    public class MediaManager : IDisposable
     {
         // Win32 虛擬多媒體按鍵 (備援發送)
         private const byte VK_MEDIA_NEXT_TRACK = 0xB0;
@@ -36,6 +36,7 @@ namespace MediaController
 
         private readonly ArtworkService _artworkService = new();
         private readonly BluetoothDeviceManager _btManager = new();
+        private readonly object _artworkLock = new();
         private GlobalSystemMediaTransportControlsSessionManager? _manager;
         private GlobalSystemMediaTransportControlsSession? _activeSession;
         private DispatcherTimer? _pollTimer;
@@ -104,30 +105,51 @@ namespace MediaController
 
         private async void BtManager_OnMediaUpdated(object? sender, BleMediaInfoEventArgs e)
         {
-            _latestBleMediaInfo = e;
-            string trackKey = $"{e.Title}\n{e.Artist}";
-            bool trackChanged = !string.Equals(_artworkTrackKey, trackKey, StringComparison.Ordinal);
-
-            if (trackChanged)
+            try
             {
-                _artworkTrackKey = trackKey;
-                _currentBleArtwork = null;
-                _artworkRequestVersion++;
+                bool trackChanged;
+                int requestVersion;
+                BitmapImage? initialArtwork;
+
+                lock (_artworkLock)
+                {
+                    _latestBleMediaInfo = e;
+                    string trackKey = $"{e.Title}\n{e.Artist}";
+                    trackChanged = !string.Equals(_artworkTrackKey, trackKey, StringComparison.Ordinal);
+
+                    if (trackChanged)
+                    {
+                        _artworkTrackKey = trackKey;
+                        _currentBleArtwork = null;
+                        _artworkRequestVersion++;
+                    }
+
+                    requestVersion = _artworkRequestVersion;
+                    initialArtwork = _currentBleArtwork;
+                }
+
+                // 播放時間與音量先立即送到 UI；不能被網路封面查詢阻塞。
+                PublishBleMediaInfo(e, initialArtwork);
+
+                if (!trackChanged) return;
+
+                var artwork = await _artworkService.FetchArtworkAsync(e.Title, e.Artist);
+                BleMediaInfoEventArgs? latestInfo;
+                lock (_artworkLock)
+                {
+                    if (requestVersion != _artworkRequestVersion) return;
+                    _currentBleArtwork = artwork;
+                    latestInfo = _latestBleMediaInfo;
+                }
+
+                if (latestInfo != null)
+                {
+                    PublishBleMediaInfo(latestInfo, artwork);
+                }
             }
-
-            // 播放時間與音量先立即送到 UI；不能被網路封面查詢阻塞。
-            PublishBleMediaInfo(e, _currentBleArtwork);
-
-            if (!trackChanged) return;
-
-            int requestVersion = _artworkRequestVersion;
-            var artwork = await _artworkService.FetchArtworkAsync(e.Title, e.Artist);
-            if (requestVersion != _artworkRequestVersion) return;
-
-            _currentBleArtwork = artwork;
-            if (_latestBleMediaInfo != null)
+            catch (Exception ex)
             {
-                PublishBleMediaInfo(_latestBleMediaInfo, artwork);
+                Logger.Log($"[MediaManager] 處理媒體更新異常: {ex.Message}");
             }
         }
 
@@ -151,9 +173,22 @@ namespace MediaController
 
         public async void RefreshAllAsync()
         {
-            Logger.Log("[RefreshAll] 手動觸發全盤掃描與連線...");
-            await _btManager.ScanAndConnectPairedDevicesAsync();
-            RefreshActiveSession();
+            try
+            {
+                Logger.Log("[RefreshAll] 手動觸發全盤掃描與連線...");
+                await _btManager.ForceRefreshAsync();
+                RefreshActiveSession();
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[RefreshAll] 異常: {ex.Message}");
+            }
+        }
+
+        public void Dispose()
+        {
+            _pollTimer?.Stop();
+            _btManager.Dispose();
         }
 
         public async void RefreshActiveSession()

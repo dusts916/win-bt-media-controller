@@ -24,7 +24,7 @@ namespace MediaController
         private const int HOTKEY_ID_VOLUME_UP = 9004;
         private const int HOTKEY_ID_VOLUME_DOWN = 9005;
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
         [DllImport("user32.dll")]
@@ -47,12 +47,21 @@ namespace MediaController
             _source = HwndSource.FromHwnd(_hWnd);
             _source?.AddHook(HwndHook);
 
-            // Register Hotkeys: Ctrl + Alt + Left / Right / Space
-            RegisterHotKey(_hWnd, HOTKEY_ID_PREV, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_LEFT);
-            RegisterHotKey(_hWnd, HOTKEY_ID_NEXT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_RIGHT);
-            RegisterHotKey(_hWnd, HOTKEY_ID_PLAYPAUSE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE);
-            RegisterHotKey(_hWnd, HOTKEY_ID_VOLUME_UP, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_UP);
-            RegisterHotKey(_hWnd, HOTKEY_ID_VOLUME_DOWN, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_DOWN);
+            // Register Hotkeys: Ctrl + Alt + Left / Right / Space / Up / Down
+            RegisterWithLog(HOTKEY_ID_PREV, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_LEFT, "Ctrl+Alt+Left");
+            RegisterWithLog(HOTKEY_ID_NEXT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_RIGHT, "Ctrl+Alt+Right");
+            RegisterWithLog(HOTKEY_ID_PLAYPAUSE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE, "Ctrl+Alt+Space");
+            RegisterWithLog(HOTKEY_ID_VOLUME_UP, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_UP, "Ctrl+Alt+Up");
+            RegisterWithLog(HOTKEY_ID_VOLUME_DOWN, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_DOWN, "Ctrl+Alt+Down");
+        }
+
+        private void RegisterWithLog(int id, uint modifiers, uint vk, string label)
+        {
+            if (!RegisterHotKey(_hWnd, id, modifiers, vk))
+            {
+                int err = Marshal.GetLastWin32Error();
+                Logger.Log($"[Hotkey] 註冊 {label} 失敗 (Win32 Error={err})，可能與其他軟體快捷鍵衝突");
+            }
         }
 
         private IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)

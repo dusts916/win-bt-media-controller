@@ -84,7 +84,8 @@ namespace MediaController
         // 【狀態/錯誤訊息不超過 3 秒，自動還原為歌手】
         private void MediaManager_StatusUpdated(object? sender, string status)
         {
-            Dispatcher.Invoke(() =>
+            if (Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(() =>
             {
                 TxtArtist.Text = status;
 
@@ -104,7 +105,8 @@ namespace MediaController
 
         private void MediaManager_MediaInfoUpdated(object? sender, MediaInfoEventArgs e)
         {
-            Dispatcher.Invoke(() =>
+            if (Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(() =>
             {
                 TxtTitle.Text = e.Title;
                 _currentArtistText = string.IsNullOrEmpty(e.Album) ? e.Artist : $"{e.Artist} • {e.Album}";
@@ -141,7 +143,8 @@ namespace MediaController
 
         private void MediaManager_PlaybackStateUpdated(object? sender, bool isPlaying)
         {
-            Dispatcher.Invoke(() =>
+            if (Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(() =>
             {
                 UpdatePlayPauseButton(isPlaying);
             });
@@ -263,7 +266,8 @@ namespace MediaController
 
         private void UpdateVolumeSliderIndicator(double change)
         {
-            Dispatcher.Invoke(() =>
+            if (Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(() =>
             {
                 double newValue = Math.Clamp(VolumeSlider.Value + change, VolumeSlider.Minimum, VolumeSlider.Maximum);
                 SetVolumeSliderValue(newValue);
@@ -370,6 +374,7 @@ namespace MediaController
             _volumeSliderTimer.Stop();
             _playbackProgressTimer.Stop();
             _hotkeyManager.Dispose();
+            _mediaManager.Dispose();
         }
     }
 }
