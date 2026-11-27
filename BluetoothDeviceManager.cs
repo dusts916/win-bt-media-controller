@@ -157,7 +157,7 @@ namespace MediaController
                 // 查詢系統目前已知的 AMS GATT 服務介面，優先嘗試曾提供過 AMS 的裝置容器
                 var amsContainerIds = await GetCachedAmsContainerIdsAsync();
 
-                var candidates = await SyncTrackedDevicesAsync(pairedDevices, out var containerIds);
+                var (candidates, containerIds) = await SyncTrackedDevicesAsync(pairedDevices);
                 if (candidates.Count == 0)
                 {
                     OnStatusMessage?.Invoke(this, "請在 iPhone 藍芽設定點擊電腦名稱連線...");
@@ -238,11 +238,10 @@ namespace MediaController
             return result;
         }
 
-        private async Task<List<BluetoothLEDevice>> SyncTrackedDevicesAsync(
-            DeviceInformationCollection pairedDevices,
-            out Dictionary<string, Guid> containerIds)
+        private async Task<(List<BluetoothLEDevice> Devices, Dictionary<string, Guid> ContainerIds)> SyncTrackedDevicesAsync(
+            DeviceInformationCollection pairedDevices)
         {
-            containerIds = new Dictionary<string, Guid>(StringComparer.Ordinal);
+            var containerIds = new Dictionary<string, Guid>(StringComparer.Ordinal);
             var currentIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var info in pairedDevices)
             {
@@ -331,7 +330,7 @@ namespace MediaController
                 if (dev != null) list.Add(dev);
             }
 
-            return list;
+            return (list, containerIds);
         }
 
         private bool IsInBackoff(string deviceId)
