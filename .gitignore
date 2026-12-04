@@ -18,5 +18,7 @@ publish/
 # Logs
 *.log
 
-# Local output
+# Local output & shortcuts
 output/
+*.lnk
+*.ink
