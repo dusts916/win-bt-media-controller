@@ -149,6 +149,7 @@ namespace MediaController
                 if (IsAmsConnected) return;
 
                 Logger.Log("[DeviceManager] 開始掃描已配對 BLE 裝置...");
+                await LogAdapterInfoOnceAsync();
                 var pairedDevices = await DeviceInformation.FindAllAsync(
                     BluetoothLEDevice.GetDeviceSelectorFromPairingState(true),
                     new[] { "System.Devices.Aep.ContainerId" });
@@ -181,7 +182,11 @@ namespace MediaController
                         continue;
                     }
 
-                    var outcome = await SetupAmsGattAsync(bleDev, expectedToken: null, forceUncachedOnRetry: true);
+                    // 自動掃描只處理「已經連線」的裝置；主動喚醒離線裝置只在使用者手動按重新整理時進行。
+                    // 之前每 6 秒對 Disconnected 裝置開 GattSession(MaintainConnection=true)，
+                    // 會逼驅動不斷重新建立連線，與系統/iPhone 自己的連線管理互相打架。
+                    var outcome = await SetupAmsGattAsync(bleDev, expectedToken: null, forceUncachedOnRetry: true,
+                        allowWake: force, respectBackoff: !force);
                     if (outcome == SetupOutcome.Connected)
                     {
                         return;
@@ -212,6 +217,37 @@ namespace MediaController
             finally
             {
                 _scanGate.Release();
+            }
+        }
+
+        private bool _adapterLogged;
+
+        private async Task LogAdapterInfoOnceAsync()
+        {
+            if (_adapterLogged) return;
+            _adapterLogged = true;
+            try
+            {
+                var adapter = await BluetoothAdapter.GetDefaultAsync();
+                if (adapter == null)
+                {
+                    Logger.Log("[Adapter] 找不到預設藍牙介面卡！");
+                    return;
+                }
+
+                // DeviceId 內含 VID/PID，可判斷是 Intel / Realtek / MediaTek 等晶片
+                Logger.Log($"[Adapter] Id={adapter.DeviceId}");
+                Logger.Log($"[Adapter] LE={adapter.IsLowEnergySupported}, Central={adapter.IsCentralRoleSupported}, " +
+                           $"Peripheral={adapter.IsPeripheralRoleSupported}, LESecureConn={adapter.AreLowEnergySecureConnectionsSupported}");
+                var radio = await adapter.GetRadioAsync();
+                if (radio != null)
+                {
+                    Logger.Log($"[Adapter] Radio={radio.Name}, State={radio.State}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Adapter] 讀取介面卡資訊失敗: {ex.Message}");
             }
         }
 
@@ -318,6 +354,16 @@ namespace MediaController
                             created.ConnectionStatusChanged += BleDev_ConnectionStatusChanged;
                             dev = created;
                             Logger.Log($"[BLE] 追蹤裝置 '{created.Name}' (Addr={created.BluetoothAddress:X12}, Type={created.BluetoothAddressType}, Status={created.ConnectionStatus})");
+                            try
+                            {
+                                var pairing = created.DeviceInformation?.Pairing;
+                                Logger.Log($"[BLE] 配對資訊: IsPaired={pairing?.IsPaired}, Protection={pairing?.ProtectionLevel}, " +
+                                           $"SecureConn={created.WasSecureConnectionUsedForPairing}, Access={created.DeviceAccessInformation?.CurrentStatus}");
+                            }
+                            catch (Exception ex)
+                            {
+                                Logger.Log($"[BLE] 讀取配對資訊失敗: {ex.Message}");
+                            }
                         }
                     }
 
@@ -348,11 +394,11 @@ namespace MediaController
                 int count = _deviceFailCounts.TryGetValue(deviceId, out var prev) ? prev + 1 : 1;
                 _deviceFailCounts[deviceId] = count;
 
-                // 指數退避：5s -> 15s -> 30s -> 60s，避免不斷喚醒或打架藍芽驅動
+                // 指數退避：3s -> 10s -> 30s -> 60s，避免不斷喚醒或打架藍芽驅動
                 int delaySeconds = count switch
                 {
-                    1 => 5,
-                    2 => 15,
+                    1 => 3,
+                    2 => 10,
                     3 => 30,
                     _ => 60
                 };
@@ -471,14 +517,15 @@ namespace MediaController
                         Logger.Log($"[ConnectionStatusChanged] '{sender.Name}' 連線狀態短時間重複觸發，略過本次握手");
                         return;
                     }
-                    _deviceBackoffUntil.Remove(sender.DeviceId);
                 }
 
                 await Task.Delay(500);
                 if (_disposed || IsAmsConnected || sender.ConnectionStatus != BluetoothConnectionStatus.Connected)
                     return;
 
-                await SetupAmsGattAsync(sender, expectedToken: null, forceUncachedOnRetry: true);
+                // 不再因 Connected 事件清除退避：連線若每 10 秒自己斷一次，舊邏輯會無限重試 (log 中已連續失敗 400+ 次)
+                await SetupAmsGattAsync(sender, expectedToken: null, forceUncachedOnRetry: true,
+                    allowWake: false, respectBackoff: true);
             }
             catch (OperationCanceledException)
             {
@@ -557,13 +604,16 @@ namespace MediaController
         private async Task<SetupOutcome> SetupAmsGattAsync(
             BluetoothLEDevice bleDev,
             CancellationToken? expectedToken,
-            bool forceUncachedOnRetry)
+            bool forceUncachedOnRetry,
+            bool allowWake,
+            bool respectBackoff)
         {
             if (_disposed) return SetupOutcome.Failed;
 
             bool entered = false;
             GattSession? localSession = null;
             bool transferSessionOwnership = false;
+            TypedEventHandler<GattSession, GattSessionStatusChangedEventArgs>? handshakeSessionLogger = null;
 
             try
             {
@@ -571,6 +621,18 @@ namespace MediaController
                 entered = true;
 
                 if (_disposed || IsAmsConnected) return SetupOutcome.Connected;
+
+                // 進入閘門後必須重新檢查：排隊期間前一次握手可能已失敗並設下退避、或裝置已斷線。
+                // 舊版只在排隊前檢查，導致上一個握手一失敗，排隊的掃描立刻對「已斷線」裝置再開一次 GattSession。
+                if (respectBackoff && IsInBackoff(bleDev.DeviceId))
+                {
+                    return SetupOutcome.Failed;
+                }
+
+                if (!allowWake && bleDev.ConnectionStatus != BluetoothConnectionStatus.Connected)
+                {
+                    return SetupOutcome.Failed;
+                }
 
                 CancellationToken token;
                 lock (_stateLock)
@@ -595,8 +657,13 @@ namespace MediaController
                     localSession = await GattSession.FromDeviceIdAsync(bleDev.BluetoothDeviceId);
                     if (localSession != null)
                     {
+                        // 握手期間也記錄工作階段狀態與錯誤碼，才能分辨是驅動、射頻還是配對金鑰問題
+                        var handshakeStart = Stopwatch.StartNew();
+                        handshakeSessionLogger = (s, e) =>
+                            Logger.Log($"[GATT] 握手中 GattSession 狀態變更: {e.Status}, Error={e.Error} (+{handshakeStart.ElapsedMilliseconds}ms)");
+                        localSession.SessionStatusChanged += handshakeSessionLogger;
                         localSession.MaintainConnection = true;
-                        Logger.Log($"[GATT] GattSession 就緒 (Status={localSession.SessionStatus}, MaxPdu={localSession.MaxPduSize})");
+                        Logger.Log($"[GATT] GattSession 就緒 (Status={localSession.SessionStatus}, MaxPdu={localSession.MaxPduSize}, CanMaintain={localSession.CanMaintainConnection})");
                     }
                 }
                 catch (Exception ex)
@@ -747,6 +814,11 @@ namespace MediaController
             }
             finally
             {
+                if (localSession != null && handshakeSessionLogger != null)
+                {
+                    localSession.SessionStatusChanged -= handshakeSessionLogger;
+                }
+
                 if (!transferSessionOwnership)
                 {
                     localSession?.Dispose();
