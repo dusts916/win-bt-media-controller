@@ -81,12 +81,26 @@ namespace MediaController
             await _mediaManager.InitializeAsync();
         }
 
-        // 【狀態/錯誤訊息不超過 3 秒，自動還原為歌手】
+        // 【狀態/錯誤訊息：有媒體連線或操作提示時 3 秒還原為歌手；無連線時的診斷狀態持久顯示】
         private void MediaManager_StatusUpdated(object? sender, string status)
         {
             if (Dispatcher.HasShutdownStarted) return;
             Dispatcher.BeginInvoke(() =>
             {
+                bool isTransientToast =
+                    status.StartsWith("✅", StringComparison.Ordinal) ||
+                    status.StartsWith("🔊", StringComparison.Ordinal) ||
+                    status.StartsWith("🔉", StringComparison.Ordinal) ||
+                    string.Equals(status, "Log 已清空", StringComparison.Ordinal);
+
+                if (!isTransientToast && !_mediaManager.HasActiveMedia)
+                {
+                    _statusResetTimer?.Stop();
+                    _currentArtistText = status;
+                    TxtArtist.Text = status;
+                    return;
+                }
+
                 TxtArtist.Text = status;
 
                 _statusResetTimer?.Stop();
@@ -196,6 +210,38 @@ namespace MediaController
         {
             Logger.Clear();
             MediaManager_StatusUpdated(this, "Log 已清空");
+        }
+
+        private async void MenuResetRadio_Click(object sender, RoutedEventArgs e)
+        {
+            Logger.Log("[UI] 使用者手動點擊重置電腦藍牙");
+            await _mediaManager.ResetBluetoothRadioAsync();
+        }
+
+        private async void MenuUnpairReset_Click(object sender, RoutedEventArgs e)
+        {
+            Logger.Log("[UI] 使用者手動點擊解除手機舊配對並重建 BLE 廣播");
+            var (containerId, name) = await _mediaManager.FindTargetPhoneContainerAsync();
+            if (containerId == null && string.IsNullOrEmpty(name))
+            {
+                MediaManager_StatusUpdated(this, "目前沒有已配對的 BLE 手機裝置，已啟動 BLE 廣播");
+                await _mediaManager.ResetBluetoothRadioAsync();
+                return;
+            }
+
+            string displayName = string.IsNullOrWhiteSpace(name) ? "iPhone" : name;
+            var confirm = MessageBox.Show(
+                this,
+                $"即將在 Windows 解除「{displayName}」的藍牙配對並軟重置電腦藍牙（不會影響其他藍牙滑鼠或耳機）。\n\n" +
+                $"完成後，請同時在 iPhone「設定 ➔ 藍牙」對這台電腦點 ⓘ ➔「忘記此裝置設定」，再重新配對連線。\n\n是否繼續？",
+                "解除舊配對並重建 BLE 廣播",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (confirm == MessageBoxResult.Yes)
+            {
+                await _mediaManager.UnpairPhoneAndResetBleAsync(containerId, name);
+            }
         }
 
         private async void BtnPrev_Click(object sender, RoutedEventArgs e)

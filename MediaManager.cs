@@ -50,6 +50,9 @@ namespace MediaController
         public event EventHandler<bool>? PlaybackStateUpdated;
         public event EventHandler<string>? StatusUpdated;
 
+        public bool IsAmsConnected => _btManager.IsAmsConnected;
+        public bool HasActiveMedia => _btManager.IsAmsConnected || _activeSession != null;
+
         public async Task InitializeAsync()
         {
             // 1. 綁定藍芽裝置管理器事件
@@ -184,6 +187,15 @@ namespace MediaController
                 Logger.Log($"[RefreshAll] 異常: {ex.Message}");
             }
         }
+
+        public Task<bool> ResetBluetoothRadioAsync() =>
+            _btManager.ResetBluetoothRadioAsync("使用者手動點擊重置電腦藍牙");
+
+        public Task<(Guid? ContainerId, string Name)> FindTargetPhoneContainerAsync() =>
+            _btManager.FindTargetPhoneContainerAsync();
+
+        public Task<string> UnpairPhoneAndResetBleAsync(Guid? containerId, string name) =>
+            _btManager.UnpairPhoneAndResetBleAsync(containerId, name);
 
         public void Dispose()
         {

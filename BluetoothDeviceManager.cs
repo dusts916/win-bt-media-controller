@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Devices.Enumeration;
+using Windows.Devices.Radios;
 using Windows.Foundation;
 
 namespace MediaController
@@ -33,6 +34,8 @@ namespace MediaController
         public static readonly Guid RemoteCommandCharUuid = new("9B3C81D8-57B1-4A8A-B8DF-0E56F7CA51C2");
         public static readonly Guid EntityUpdateCharUuid = new("2F7CABCE-808D-411F-9A0C-BB92BA96C102");
         public static readonly Guid EntityAttributeCharUuid = new("C6B2F38C-23AB-46D8-A6AB-A3A870BBD5D7");
+        public static readonly Guid CompanionPeripheralServiceUuid = new("A7E5C1D0-4B8F-4E92-9A61-3C5F7E8D9B01");
+        public static readonly Guid CompanionHandshakeCharUuid = new("A7E5C1D1-4B8F-4E92-9A61-3C5F7E8D9B01");
 
         private readonly Dictionary<string, BluetoothLEDevice> _trackedDevices = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _deviceFailCounts = new(StringComparer.Ordinal);
@@ -59,8 +62,15 @@ namespace MediaController
 
         private readonly SemaphoreSlim _scanGate = new(1, 1);
         private readonly SemaphoreSlim _setupGate = new(1, 1);
+        private readonly SemaphoreSlim _peripheralGate = new(1, 1);
+        private readonly SemaphoreSlim _radioResetGate = new(1, 1);
         private readonly object _stateLock = new();
         private CancellationTokenSource _connectionLifetime = new();
+        private GattServiceProvider? _peripheralProvider;
+        private GattLocalCharacteristic? _peripheralChar;
+        private bool _peripheralAdvertisingStarted;
+        private bool _autoRadioResetUsed;
+        private bool _gattQueuePoisoned;
         private bool _disposed;
 
         public event EventHandler<BleMediaInfoEventArgs>? OnMediaUpdated;
@@ -131,19 +141,47 @@ namespace MediaController
                     ResetActiveAmsConnection(clearMetadata: true);
                 }
             }
-
-            lock (_stateLock)
+            else
             {
-                _deviceFailCounts.Clear();
-                _shortAbortCounts.Clear();
-                _deviceBackoffUntil.Clear();
-                _lastConnectAttempt.Clear();
-                _everAttemptedWake.Clear();
+                lock (_stateLock)
+                {
+                    ResetActiveAmsConnection(clearMetadata: true);
+                }
             }
 
-            // 手動重新整理時釋放舊的 BluetoothLEDevice 控制代碼，避免沿用已在 bthserv 中卡死的實例
-            EvictAllTrackedDevices();
+            await _setupGate.WaitAsync();
+            try
+            {
+                lock (_stateLock)
+                {
+                    _deviceFailCounts.Clear();
+                    _shortAbortCounts.Clear();
+                    _deviceBackoffUntil.Clear();
+                    _lastConnectAttempt.Clear();
+                    _everAttemptedWake.Clear();
+                }
 
+                // 手動重新整理時在 _setupGate 保護下釋放舊控制代碼，避免與正在執行的握手互相競態處置
+                EvictAllTrackedDevices();
+            }
+            finally
+            {
+                _setupGate.Release();
+            }
+
+            bool poisoned;
+            lock (_stateLock)
+            {
+                poisoned = _gattQueuePoisoned;
+            }
+
+            if (poisoned)
+            {
+                await ResetBluetoothRadioAsync("手動重新整理時偵測到 GATT 佇列曾卡死");
+                return;
+            }
+
+            await EnsurePeripheralAdvertisingAsync();
             await ScanAndConnectPairedDevicesAsync(force: true);
         }
 
@@ -152,31 +190,53 @@ namespace MediaController
             if (_disposed) return;
             if (!await _scanGate.WaitAsync(0)) return;
 
+            bool triggerAutoRadioReset = false;
+
             try
             {
                 if (IsAmsConnected) return;
 
+                await EnsurePeripheralAdvertisingAsync();
+
                 Logger.Log("[DeviceManager] 開始掃描已配對 BLE 裝置...");
                 await LogAdapterInfoOnceAsync();
+                string[] aepProps =
+                {
+                    "System.Devices.Aep.ContainerId",
+                    "System.Devices.Aep.IsConnected",
+                    "System.Devices.Aep.Bluetooth.Le.IsConnectable"
+                };
                 var pairedDevices = await DeviceInformation.FindAllAsync(
                     BluetoothLEDevice.GetDeviceSelectorFromPairingState(true),
-                    new[]
+                    aepProps);
+                var connectedDevices = await DeviceInformation.FindAllAsync(
+                    BluetoothLEDevice.GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus.Connected),
+                    aepProps);
+
+                var mergedMap = new Dictionary<string, DeviceInformation>(StringComparer.Ordinal);
+                foreach (var info in pairedDevices)
+                {
+                    mergedMap[info.Id] = info;
+                }
+                foreach (var info in connectedDevices)
+                {
+                    if (!mergedMap.ContainsKey(info.Id))
                     {
-                        "System.Devices.Aep.ContainerId",
-                        "System.Devices.Aep.IsConnected",
-                        "System.Devices.Aep.Bluetooth.Le.IsConnectable"
-                    });
-                Logger.Log($"[BLE] 找到 {pairedDevices.Count} 個已配對 BLE 裝置");
+                        mergedMap[info.Id] = info;
+                    }
+                }
+                var discoveredDevices = mergedMap.Values.ToList();
+                Logger.Log($"[BLE] 找到 {pairedDevices.Count} 個已配對 BLE 裝置，目前連線中 {connectedDevices.Count} 個");
 
                 // 查詢系統目前已知的 AMS GATT 服務介面，優先嘗試曾提供過 AMS 的裝置容器
                 var amsContainerIds = await GetCachedAmsContainerIdsAsync();
 
-                var candidates = await SyncTrackedDevicesAsync(pairedDevices, amsContainerIds, force);
+                var candidates = await SyncTrackedDevicesAsync(discoveredDevices, amsContainerIds, force);
                 if (candidates.Count == 0)
                 {
-                    if (pairedDevices.Count == 0)
+                    if (discoveredDevices.Count == 0)
                     {
-                        OnStatusMessage?.Invoke(this, "請在 iPhone 藍芽設定點擊電腦名稱連線...");
+                        OnStatusMessage?.Invoke(this, "📡 BLE 廣播已就緒，請在 iPhone 藍芽設定配對或連線電腦...");
                     }
                     return;
                 }
@@ -189,6 +249,11 @@ namespace MediaController
 
                 bool anyUnreachableWhileConnected = false;
                 bool anyStuckAtBaseMtu = false;
+                bool poisoned;
+                lock (_stateLock)
+                {
+                    poisoned = _gattQueuePoisoned;
+                }
 
                 foreach (var bleDev in ordered)
                 {
@@ -199,7 +264,8 @@ namespace MediaController
                         continue;
                     }
 
-                    bool allowWake = force || ConsumeInitialWakeQuota(bleDev.DeviceId);
+                    bool allowWake = (force && !poisoned) ||
+                                     (IsKnownAmsDevice(bleDev.DeviceId) && ConsumeInitialWakeQuota(bleDev.DeviceId));
                     var outcome = await SetupAmsGattAsync(bleDev, expectedToken: null, forceUncachedOnRetry: true,
                         allowWake: allowWake, respectBackoff: !force);
                     if (outcome == SetupOutcome.Connected)
@@ -221,15 +287,32 @@ namespace MediaController
                 {
                     if (anyStuckAtBaseMtu)
                     {
-                        OnStatusMessage?.Invoke(this, "藍芽 GATT 卡死(MTU=23)，請雙邊忘記裝置重配或更新藍芽驅動");
+                        bool shouldAutoReset = false;
+                        lock (_stateLock)
+                        {
+                            if (!_autoRadioResetUsed)
+                            {
+                                _autoRadioResetUsed = true;
+                                shouldAutoReset = true;
+                            }
+                        }
+
+                        if (shouldAutoReset)
+                        {
+                            triggerAutoRadioReset = true;
+                        }
+                        else
+                        {
+                            OnStatusMessage?.Invoke(this, "⚠️ 藍牙卡在 MTU=23：請右鍵點「解除手機舊配對」或「重置電腦藍牙」");
+                        }
                     }
                     else if (anyUnreachableWhileConnected)
                     {
-                        OnStatusMessage?.Invoke(this, "BLE GATT 無法存取，請確認 iPhone 藍芽連線或重新配對");
+                        OnStatusMessage?.Invoke(this, "BLE GATT 無法存取，請確認 iPhone 藍芽連線或右鍵重置藍牙");
                     }
                     else
                     {
-                        OnStatusMessage?.Invoke(this, "請在 iPhone 藍芽設定點擊電腦名稱連線...");
+                        OnStatusMessage?.Invoke(this, "📡 BLE 廣播待命中，請確認 iPhone 藍芽已連線...");
                     }
                 }
             }
@@ -240,6 +323,11 @@ namespace MediaController
             finally
             {
                 _scanGate.Release();
+            }
+
+            if (triggerAutoRadioReset && !_disposed && !IsAmsConnected)
+            {
+                await ResetBluetoothRadioAsync("首次偵測到 BLE GATT MTU=23 逾時死鎖");
             }
         }
 
@@ -298,7 +386,7 @@ namespace MediaController
         }
 
         private async Task<List<BluetoothLEDevice>> SyncTrackedDevicesAsync(
-            DeviceInformationCollection pairedDevices,
+            IReadOnlyList<DeviceInformation> pairedDevices,
             HashSet<Guid> amsContainerIds,
             bool force)
         {
@@ -440,25 +528,37 @@ namespace MediaController
             }
         }
 
-        private void EvictTrackedDevice(string deviceId)
+        private void EvictTrackedDevice(string deviceId, BluetoothLEDevice? expectedInstance = null)
         {
             BluetoothLEDevice? removed = null;
             lock (_stateLock)
             {
                 if (_trackedDevices.TryGetValue(deviceId, out var dev))
                 {
-                    if (ReferenceEquals(dev, _activeBleDevice) && _remoteCommandChar == null)
+                    if (expectedInstance != null && !ReferenceEquals(dev, expectedInstance))
                     {
-                        _activeBleDevice = null;
+                        removed = expectedInstance;
                     }
-                    dev.ConnectionStatusChanged -= BleDev_ConnectionStatusChanged;
-                    _trackedDevices.Remove(deviceId);
-                    removed = dev;
+                    else
+                    {
+                        if (ReferenceEquals(dev, _activeBleDevice) && _remoteCommandChar == null)
+                        {
+                            _activeBleDevice = null;
+                        }
+                        dev.ConnectionStatusChanged -= BleDev_ConnectionStatusChanged;
+                        _trackedDevices.Remove(deviceId);
+                        removed = dev;
+                    }
+                }
+                else if (expectedInstance != null)
+                {
+                    removed = expectedInstance;
                 }
             }
 
             if (removed != null)
             {
+                removed.ConnectionStatusChanged -= BleDev_ConnectionStatusChanged;
                 try
                 {
                     removed.Dispose();
@@ -640,7 +740,24 @@ namespace MediaController
                     allowWake: false, respectBackoff: true);
                 if (outcome == SetupOutcome.StuckAtBaseMtu)
                 {
-                    OnStatusMessage?.Invoke(this, "藍芽 GATT 卡死(MTU=23)，請雙邊忘記裝置重配或更新藍芽驅動");
+                    bool shouldAutoReset = false;
+                    lock (_stateLock)
+                    {
+                        if (!_autoRadioResetUsed)
+                        {
+                            _autoRadioResetUsed = true;
+                            shouldAutoReset = true;
+                        }
+                    }
+
+                    if (shouldAutoReset)
+                    {
+                        await ResetBluetoothRadioAsync("連線事件偵測到首次 BLE GATT MTU=23 逾時死鎖");
+                    }
+                    else
+                    {
+                        OnStatusMessage?.Invoke(this, "⚠️ 藍牙卡在 MTU=23：請右鍵點「解除手機舊配對」或「重置電腦藍牙」");
+                    }
                 }
             }
             catch (OperationCanceledException)
@@ -699,7 +816,7 @@ namespace MediaController
                 if (session.MaxPduSize > 23) return;
 
                 using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                var completed = await Task.WhenAny(tcs.Task, Task.Delay(1500, delayCts.Token));
+                var completed = await Task.WhenAny(tcs.Task, Task.Delay(2500, delayCts.Token));
                 delayCts.Cancel();
 
                 if (completed == tcs.Task)
@@ -709,7 +826,7 @@ namespace MediaController
                 else
                 {
                     token.ThrowIfCancellationRequested();
-                    Logger.Log($"[GATT] 等待 MTU 協商 1500ms 後仍維持基礎值 MaxPdu={session.MaxPduSize}");
+                    Logger.Log($"[GATT] 等待 MTU 協商 2500ms 後仍維持基礎值 MaxPdu={session.MaxPduSize}");
                 }
             }
             finally
@@ -833,13 +950,25 @@ namespace MediaController
                         handshakeSessionLogger = (s, e) =>
                             Logger.Log($"[GATT] 握手中 GattSession 狀態變更: {e.Status}, Error={e.Error} (+{sessionTimer.ElapsedMilliseconds}ms)");
                         localSession.SessionStatusChanged += handshakeSessionLogger;
-                        localSession.MaintainConnection = true;
+                        if (!initialConnected && allowWake)
+                        {
+                            localSession.MaintainConnection = true;
+                        }
                         Logger.Log($"[GATT] GattSession 就緒 (Status={localSession.SessionStatus}, MaxPdu={localSession.MaxPduSize}, CanMaintain={localSession.CanMaintainConnection})");
 
                         // 若連結剛建立且 MTU 仍在預設 23，稍候 iOS 完成加密與 MTU 交換，避免與系統 BthLEEnum 初始列舉相撞
                         if (localSession.MaxPduSize <= 23)
                         {
                             await WaitForMtuNegotiationAsync(localSession, token);
+                        }
+
+                        if (localSession.MaxPduSize > 23)
+                        {
+                            lock (_stateLock)
+                            {
+                                _gattQueuePoisoned = false;
+                            }
+                            localSession.MaintainConnection = true;
                         }
                     }
                 }
@@ -850,6 +979,20 @@ namespace MediaController
                 catch (Exception ex)
                 {
                     Logger.Log($"[GATT] 啟用 GattSession 略過: {ex.Message}");
+                }
+
+                bool isPoisoned;
+                lock (_stateLock)
+                {
+                    isPoisoned = _gattQueuePoisoned;
+                }
+
+                if (isPoisoned && (localSession == null || localSession.MaxPduSize <= 23) && !hasCachedAms)
+                {
+                    Logger.Log("[GATT] 先前 Uncached 查詢已在 MaxPdu=23 逾時卡死，略過重複送出空中查詢以免加深 bthserv 阻塞 (等待 MTU>23 或藍牙軟重置)");
+                    shouldEvictDevice = true;
+                    RecordFailureBackoff(bleDev.DeviceId);
+                    return SetupOutcome.StuckAtBaseMtu;
                 }
 
                 bool sawUnreachable = false;
@@ -940,12 +1083,14 @@ namespace MediaController
                                 throw new OperationCanceledException("連線已失效");
 
                             _knownAmsDeviceIds.Add(bleDev.DeviceId);
+                            _gattQueuePoisoned = false;
                             _amsService = service;
                             _remoteCommandChar = remote;
                             _entityUpdateChar = update;
                             _gattSession = localSession;
                             if (_gattSession != null)
                             {
+                                _gattSession.MaintainConnection = true;
                                 _gattSession.SessionStatusChanged += GattSession_SessionStatusChanged;
                             }
                             service = null;
@@ -965,6 +1110,13 @@ namespace MediaController
                     catch (TimeoutException ex)
                     {
                         sawTimeout = true;
+                        if (localSession == null || localSession.MaxPduSize <= 23)
+                        {
+                            lock (_stateLock)
+                            {
+                                _gattQueuePoisoned = true;
+                            }
+                        }
                         Logger.Log($"[SetupAmsGatt] 嘗試 {attempt}/{maxAttempts} 逾時 (MaxPdu={localSession?.MaxPduSize}): {ex.Message}");
                         break;
                     }
@@ -1021,6 +1173,13 @@ namespace MediaController
                         }
                     }
                 }
+                else
+                {
+                    lock (_stateLock)
+                    {
+                        _shortAbortCounts.Remove(bleDev.DeviceId);
+                    }
+                }
 
                 if (allowImmediateRetry)
                 {
@@ -1056,7 +1215,7 @@ namespace MediaController
 
                     if (shouldEvictDevice)
                     {
-                        EvictTrackedDevice(bleDev.DeviceId);
+                        EvictTrackedDevice(bleDev.DeviceId, bleDev);
                     }
                 }
 
@@ -1251,10 +1410,418 @@ namespace MediaController
             OnStatusMessage?.Invoke(this, "AMS 連線失效，正在重新連線...");
         }
 
+        private async Task EnsurePeripheralAdvertisingAsync()
+        {
+            if (_disposed) return;
+
+            await _peripheralGate.WaitAsync();
+            try
+            {
+                if (_disposed) return;
+
+                if (_peripheralProvider != null &&
+                    _peripheralAdvertisingStarted &&
+                    _peripheralProvider.AdvertisementStatus == GattServiceProviderAdvertisementStatus.Started)
+                {
+                    return;
+                }
+
+                StopPeripheralAdvertisingCore();
+
+                var res = await GattServiceProvider.CreateAsync(CompanionPeripheralServiceUuid);
+                if (res.Error != BluetoothError.Success || res.ServiceProvider == null)
+                {
+                    Logger.Log($"[Peripheral] 建立 GattServiceProvider 失敗: {res.Error}");
+                    return;
+                }
+
+                var cp = new GattLocalCharacteristicParameters
+                {
+                    CharacteristicProperties = GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify,
+                    ReadProtectionLevel = GattProtectionLevel.EncryptionRequired,
+                    UserDescription = "BT Media Controller Link"
+                };
+
+                var charRes = await res.ServiceProvider.Service.CreateCharacteristicAsync(CompanionHandshakeCharUuid, cp);
+                if (charRes.Error != BluetoothError.Success || charRes.Characteristic == null)
+                {
+                    Logger.Log($"[Peripheral] 建立特徵碼失敗: {charRes.Error}");
+                    return;
+                }
+
+                _peripheralChar = charRes.Characteristic;
+                _peripheralChar.ReadRequested += PeripheralChar_ReadRequested;
+                _peripheralChar.SubscribedClientsChanged += PeripheralChar_SubscribedClientsChanged;
+
+                res.ServiceProvider.AdvertisementStatusChanged += PeripheralProvider_AdvertisementStatusChanged;
+                res.ServiceProvider.StartAdvertising(new GattServiceProviderAdvertisingParameters
+                {
+                    IsConnectable = true,
+                    IsDiscoverable = true
+                });
+
+                _peripheralProvider = res.ServiceProvider;
+                _peripheralAdvertisingStarted = true;
+                Logger.Log("[Peripheral] 已啟動可連線 BLE 周邊廣播 (IsConnectable=True, IsDiscoverable=True)");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Peripheral] 啟動 BLE 周邊廣播異常: {ex.Message}");
+                StopPeripheralAdvertisingCore();
+            }
+            finally
+            {
+                _peripheralGate.Release();
+            }
+        }
+
+        private async Task StopPeripheralAdvertisingAsync()
+        {
+            await _peripheralGate.WaitAsync();
+            try
+            {
+                StopPeripheralAdvertisingCore();
+            }
+            finally
+            {
+                _peripheralGate.Release();
+            }
+        }
+
+        private void StopPeripheralAdvertisingCore()
+        {
+            if (_peripheralChar != null)
+            {
+                _peripheralChar.ReadRequested -= PeripheralChar_ReadRequested;
+                _peripheralChar.SubscribedClientsChanged -= PeripheralChar_SubscribedClientsChanged;
+                _peripheralChar = null;
+            }
+
+            if (_peripheralProvider != null)
+            {
+                _peripheralProvider.AdvertisementStatusChanged -= PeripheralProvider_AdvertisementStatusChanged;
+                if (_peripheralAdvertisingStarted)
+                {
+                    try
+                    {
+                        _peripheralProvider.StopAdvertising();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"[Peripheral] 停止 BLE 廣播異常: {ex.Message}");
+                    }
+                }
+                _peripheralProvider = null;
+                _peripheralAdvertisingStarted = false;
+            }
+        }
+
+        private void PeripheralProvider_AdvertisementStatusChanged(
+            GattServiceProvider sender,
+            GattServiceProviderAdvertisementStatusChangedEventArgs args)
+        {
+            Logger.Log($"[Peripheral] BLE 周邊廣播狀態變更: {args.Status}, Error={args.Error}");
+        }
+
+        private async void PeripheralChar_ReadRequested(
+            GattLocalCharacteristic sender,
+            GattReadRequestedEventArgs args)
+        {
+            var deferral = args.GetDeferral();
+            try
+            {
+                var req = await args.GetRequestAsync();
+                string deviceId = args.Session.DeviceId.Id;
+                ushort maxPdu = args.Session.MaxPduSize;
+                Logger.Log($"[Peripheral] 收到連入讀取請求: DeviceId={deviceId}, MaxPdu={maxPdu}");
+
+                req?.RespondWithValue(Encoding.UTF8.GetBytes("BTMediaController").AsBuffer());
+                _ = TryConnectFromPeripheralSessionAsync(deviceId);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Peripheral] ReadRequested 異常: {ex.Message}");
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+        }
+
+        private void PeripheralChar_SubscribedClientsChanged(GattLocalCharacteristic sender, object args)
+        {
+            try
+            {
+                foreach (var client in sender.SubscribedClients)
+                {
+                    string deviceId = client.Session.DeviceId.Id;
+                    Logger.Log($"[Peripheral] 收到連入訂閱: DeviceId={deviceId}, MaxPdu={client.Session.MaxPduSize}");
+                    _ = TryConnectFromPeripheralSessionAsync(deviceId);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Peripheral] SubscribedClientsChanged 異常: {ex.Message}");
+            }
+        }
+
+        private async Task TryConnectFromPeripheralSessionAsync(string deviceId)
+        {
+            if (_disposed || IsAmsConnected || string.IsNullOrEmpty(deviceId)) return;
+
+            try
+            {
+                BluetoothLEDevice? dev = null;
+                lock (_stateLock)
+                {
+                    _trackedDevices.TryGetValue(deviceId, out dev);
+                }
+
+                if (dev == null)
+                {
+                    var created = await BluetoothLEDevice.FromIdAsync(deviceId);
+                    if (created == null) return;
+
+                    bool duplicate = false;
+                    lock (_stateLock)
+                    {
+                        if (_trackedDevices.TryGetValue(deviceId, out var existing))
+                        {
+                            duplicate = true;
+                            dev = existing;
+                        }
+                        else
+                        {
+                            _trackedDevices[deviceId] = created;
+                            created.ConnectionStatusChanged += BleDev_ConnectionStatusChanged;
+                            dev = created;
+                        }
+                    }
+
+                    if (duplicate)
+                    {
+                        created.Dispose();
+                    }
+                }
+
+                if (dev == null || _disposed || IsAmsConnected) return;
+
+                Logger.Log($"[Peripheral] 由連入工作階段反向連接 AMS: '{dev.Name}' ({dev.ConnectionStatus})");
+                await SetupAmsGattAsync(dev, expectedToken: null, forceUncachedOnRetry: true,
+                    allowWake: false, respectBackoff: false);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Peripheral] 反向連接 AMS 異常: {ex.Message}");
+            }
+        }
+
+        public async Task<bool> ResetBluetoothRadioAsync(string reason)
+        {
+            if (_disposed) return false;
+            if (!await _radioResetGate.WaitAsync(0)) return false;
+
+            try
+            {
+                Logger.Log($"[RadioReset] 啟動免管理員藍牙軟重置 (原因: {reason})...");
+                OnStatusMessage?.Invoke(this, "⚡ 正在重置電腦藍牙以解除 GATT 卡死...");
+
+                await StopPeripheralAdvertisingAsync();
+
+                lock (_stateLock)
+                {
+                    ResetActiveAmsConnection(clearMetadata: false);
+                }
+
+                await _setupGate.WaitAsync();
+                try
+                {
+                    EvictAllTrackedDevices();
+                }
+                finally
+                {
+                    _setupGate.Release();
+                }
+
+                var access = await Radio.RequestAccessAsync();
+                if (access != RadioAccessStatus.Allowed)
+                {
+                    Logger.Log($"[RadioReset] Radio.RequestAccessAsync 被拒絕: {access}");
+                    OnStatusMessage?.Invoke(this, $"⚠️ 無法存取藍牙開關 ({access})");
+                    return false;
+                }
+
+                var adapter = await BluetoothAdapter.GetDefaultAsync();
+                var radio = adapter != null ? await adapter.GetRadioAsync() : null;
+                if (radio == null)
+                {
+                    Logger.Log("[RadioReset] 找不到預設藍牙 Radio");
+                    OnStatusMessage?.Invoke(this, "⚠️ 找不到電腦藍牙介面卡");
+                    return false;
+                }
+
+                var offRes = await radio.SetStateAsync(RadioState.Off);
+                Logger.Log($"[RadioReset] Radio Off 結果: {offRes}");
+                await Task.Delay(1800);
+
+                var onRes = await radio.SetStateAsync(RadioState.On);
+                Logger.Log($"[RadioReset] Radio On 結果: {onRes}");
+                await Task.Delay(1500);
+
+                lock (_stateLock)
+                {
+                    _gattQueuePoisoned = false;
+                    _deviceFailCounts.Clear();
+                    _shortAbortCounts.Clear();
+                    _deviceBackoffUntil.Clear();
+                    _lastConnectAttempt.Clear();
+                }
+
+                await EnsurePeripheralAdvertisingAsync();
+                await ScanAndConnectPairedDevicesAsync(force: false);
+
+                if (!IsAmsConnected)
+                {
+                    OnStatusMessage?.Invoke(this, "📡 藍牙已重置且 BLE 廣播就緒，請確認 iPhone 藍牙已連線");
+                }
+
+                return onRes == RadioAccessStatus.Allowed;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[RadioReset] 藍牙軟重置異常: {ex.Message}");
+                OnStatusMessage?.Invoke(this, $"⚠️ 藍牙重置失敗: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                _radioResetGate.Release();
+            }
+        }
+
+        public async Task<(Guid? ContainerId, string Name)> FindTargetPhoneContainerAsync()
+        {
+            var paired = await DeviceInformation.FindAllAsync(
+                BluetoothLEDevice.GetDeviceSelectorFromPairingState(true),
+                new[] { "System.Devices.Aep.ContainerId" });
+
+            DeviceInformation? chosen = null;
+            string? activeId;
+            lock (_stateLock)
+            {
+                activeId = _activeBleDevice?.DeviceId;
+            }
+
+            if (activeId != null)
+            {
+                chosen = paired.FirstOrDefault(d => string.Equals(d.Id, activeId, StringComparison.Ordinal));
+            }
+
+            chosen ??= paired.FirstOrDefault(d => IsKnownAmsDevice(d.Id)) ?? paired.FirstOrDefault();
+            if (chosen == null)
+            {
+                return (null, "");
+            }
+
+            Guid? containerId = null;
+            if (chosen.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var raw) && raw is Guid cid)
+            {
+                containerId = cid;
+            }
+
+            return (containerId, chosen.Name ?? "");
+        }
+
+        public async Task<string> UnpairPhoneAndResetBleAsync(Guid? targetContainerId, string targetName)
+        {
+            await StopPeripheralAdvertisingAsync();
+
+            lock (_stateLock)
+            {
+                ResetActiveAmsConnection(clearMetadata: true);
+                _knownAmsDeviceIds.Clear();
+                _everAttemptedWake.Clear();
+            }
+
+            await _setupGate.WaitAsync();
+            try
+            {
+                EvictAllTrackedDevices();
+            }
+            finally
+            {
+                _setupGate.Release();
+            }
+
+            string[] props = { "System.Devices.Aep.ContainerId" };
+            var blePaired = await DeviceInformation.FindAllAsync(
+                BluetoothLEDevice.GetDeviceSelectorFromPairingState(true), props);
+            var classicPaired = await DeviceInformation.FindAllAsync(
+                BluetoothDevice.GetDeviceSelectorFromPairingState(true), props);
+
+            var targets = blePaired.Concat(classicPaired)
+                .Where(info =>
+                {
+                    if (targetContainerId.HasValue &&
+                        info.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var raw) &&
+                        raw is Guid cid &&
+                        cid == targetContainerId.Value)
+                    {
+                        return true;
+                    }
+
+                    return !string.IsNullOrWhiteSpace(targetName) &&
+                           string.Equals(info.Name, targetName, StringComparison.Ordinal);
+                })
+                .GroupBy(info => info.Id, StringComparer.Ordinal)
+                .Select(g => g.First())
+                .ToList();
+
+            int unpairedCount = 0;
+            foreach (var info in targets)
+            {
+                try
+                {
+                    var res = await info.Pairing.UnpairAsync();
+                    Logger.Log($"[Unpair] Id={info.Id}, Name='{info.Name}', Result={res.Status}");
+                    if (res.Status == DeviceUnpairingResultStatus.Unpaired ||
+                        res.Status == DeviceUnpairingResultStatus.AlreadyUnpaired)
+                    {
+                        unpairedCount++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"[Unpair] Id={info.Id} 失敗: {ex.Message}");
+                }
+            }
+
+            await ResetBluetoothRadioAsync("解除舊配對後重置藍牙並啟動 BLE 廣播");
+            string status = "🔗 已清除電腦舊配對！請在 iPhone 藍牙對電腦點「忘記此裝置」後重新配對";
+            OnStatusMessage?.Invoke(this, status);
+            return $"已解除 {unpairedCount}/{targets.Count} 個配對項目";
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
+
+            if (_peripheralGate.Wait(500))
+            {
+                try
+                {
+                    StopPeripheralAdvertisingCore();
+                }
+                finally
+                {
+                    _peripheralGate.Release();
+                }
+            }
+            else
+            {
+                StopPeripheralAdvertisingCore();
+            }
 
             List<BluetoothLEDevice> toDispose;
             lock (_stateLock)
@@ -1272,6 +1839,8 @@ namespace MediaController
 
             _scanGate.Dispose();
             _setupGate.Dispose();
+            _peripheralGate.Dispose();
+            _radioResetGate.Dispose();
         }
     }
 }
