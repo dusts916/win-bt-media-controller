@@ -107,8 +107,13 @@
 
             <!-- 控制按鈕區 -->
             <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Vertical" VerticalAlignment="Center">
-                <!-- 右上角小工具按鈕 (重新整理/置頂/縮小/關閉) -->
+                <!-- 右上角小工具按鈕 (電量/重新整理/置頂/縮小/關閉) -->
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,4">
+                    <Border x:Name="BatteryBadge" Background="#181825" BorderBrush="#313244" BorderThickness="1"
+                            CornerRadius="5" Padding="5,1" Margin="0,0,4,0" VerticalAlignment="Center"
+                            ToolTip="手機即時電量（連線 iPhone 後自動透過 BLE 同步）">
+                        <TextBlock x:Name="TxtBattery" Text="🔋 --%" Foreground="#6C7086" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    </Border>
                     <Button x:Name="BtnRefresh" Content="🔄" Style="{StaticResource IconBtnStyle}" Click="BtnRefresh_Click" ToolTip="手動重新偵測"/>
                     <Button x:Name="BtnPin" Content="📌" Style="{StaticResource IconBtnStyle}" Click="BtnPin_Click" ToolTip="切換置頂"/>
                     <Button x:Name="BtnMin" Content="🗕" Style="{StaticResource IconBtnStyle}" Click="BtnMin_Click" ToolTip="縮小"/>

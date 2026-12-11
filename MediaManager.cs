@@ -45,10 +45,12 @@ namespace MediaController
         private BleMediaInfoEventArgs? _latestBleMediaInfo;
         private int _artworkRequestVersion;
         private int _bleRetryCounter;
+        private int _batteryPollCounter;
 
         public event EventHandler<MediaInfoEventArgs>? MediaInfoUpdated;
         public event EventHandler<bool>? PlaybackStateUpdated;
         public event EventHandler<string>? StatusUpdated;
+        public event EventHandler<int?>? BatteryLevelUpdated;
 
         public bool IsAmsConnected => _btManager.IsAmsConnected;
         public bool HasActiveMedia => _btManager.IsAmsConnected || _activeSession != null;
@@ -58,6 +60,7 @@ namespace MediaController
             // 1. 綁定藍芽裝置管理器事件
             _btManager.OnStatusMessage += (s, msg) => StatusUpdated?.Invoke(this, msg);
             _btManager.OnMediaUpdated += BtManager_OnMediaUpdated;
+            _btManager.OnBatteryUpdated += (s, level) => BatteryLevelUpdated?.Invoke(this, level);
 
             // 啟動已配對裝置掃描與連線 (在背景執行不阻塞 UI)
             _ = _btManager.ScanAndConnectPairedDevicesAsync();
@@ -91,6 +94,7 @@ namespace MediaController
                 RefreshActiveSession();
                 if (!_btManager.IsAmsConnected)
                 {
+                    _batteryPollCounter = 0;
                     _bleRetryCounter++;
                     // 每 6 秒 (3 次計時) 自動嘗試掃描與連線一次 BLE
                     if (_bleRetryCounter % 3 == 0)
@@ -101,6 +105,12 @@ namespace MediaController
                 else
                 {
                     _bleRetryCounter = 0;
+                    _batteryPollCounter++;
+                    if (_batteryPollCounter >= 30)
+                    {
+                        _batteryPollCounter = 0;
+                        _ = _btManager.RefreshBatteryAsync();
+                    }
                 }
             };
             _pollTimer.Start();

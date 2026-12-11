@@ -12,6 +12,7 @@ using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Devices.Enumeration;
 using Windows.Devices.Radios;
 using Windows.Foundation;
+using Windows.Storage.Streams;
 
 namespace MediaController
 {
@@ -36,6 +37,9 @@ namespace MediaController
         public static readonly Guid EntityAttributeCharUuid = new("C6B2F38C-23AB-46D8-A6AB-A3A870BBD5D7");
         public static readonly Guid CompanionPeripheralServiceUuid = new("A7E5C1D0-4B8F-4E92-9A61-3C5F7E8D9B01");
         public static readonly Guid CompanionHandshakeCharUuid = new("A7E5C1D1-4B8F-4E92-9A61-3C5F7E8D9B01");
+        // 標準 Bluetooth SIG Battery Service (BAS) UUIDs (iOS 原生提供)
+        public static readonly Guid BatteryServiceUuid = new("0000180F-0000-1000-8000-00805F9B34FB");
+        public static readonly Guid BatteryLevelCharUuid = new("00002A19-0000-1000-8000-00805F9B34FB");
 
         private readonly Dictionary<string, BluetoothLEDevice> _trackedDevices = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _deviceFailCounts = new(StringComparer.Ordinal);
@@ -50,6 +54,9 @@ namespace MediaController
         private GattCharacteristic? _entityUpdateChar;
         private GattDeviceService? _amsService;
         private GattSession? _gattSession;
+        private GattDeviceService? _batteryService;
+        private GattCharacteristic? _batteryChar;
+        private int? _batteryLevel;
 
         private string _title = "";
         private string _artist = "";
@@ -75,6 +82,18 @@ namespace MediaController
 
         public event EventHandler<BleMediaInfoEventArgs>? OnMediaUpdated;
         public event EventHandler<string>? OnStatusMessage;
+        public event EventHandler<int?>? OnBatteryUpdated;
+
+        public int? BatteryLevel
+        {
+            get
+            {
+                lock (_stateLock)
+                {
+                    return _batteryLevel;
+                }
+            }
+        }
 
         public bool IsAmsConnected
         {
@@ -126,6 +145,7 @@ namespace MediaController
                     {
                         Logger.Log("[DeviceManager] 現有 AMS 連線健康，已重新刷新屬性訂閱");
                         OnStatusMessage?.Invoke(this, $"AMS 已連線: {ConnectedDeviceName}");
+                        _ = RefreshBatteryAsync();
                         return;
                     }
 
@@ -637,11 +657,17 @@ namespace MediaController
             if (_entityUpdateChar != null)
                 _entityUpdateChar.ValueChanged -= EntityUpdateChar_ValueChanged;
 
+            if (_batteryChar != null)
+                _batteryChar.ValueChanged -= BatteryChar_ValueChanged;
+
             if (_gattSession != null)
                 _gattSession.SessionStatusChanged -= GattSession_SessionStatusChanged;
 
             _remoteCommandChar = null;
             _entityUpdateChar = null;
+            _batteryChar = null;
+            _batteryService?.Dispose();
+            _batteryService = null;
             _amsService?.Dispose();
             _amsService = null;
             _gattSession?.Dispose();
@@ -658,6 +684,7 @@ namespace MediaController
                 _duration = null;
                 _elapsedTime = null;
                 _playbackRate = 0;
+                _batteryLevel = null;
             }
         }
 
@@ -669,13 +696,20 @@ namespace MediaController
                 if (args.Status == GattSessionStatus.Closed)
                 {
                     bool shouldNotify = false;
+                    bool resetBattery = false;
                     lock (_stateLock)
                     {
                         if (ReferenceEquals(sender, _gattSession))
                         {
                             shouldNotify = _remoteCommandChar != null;
+                            resetBattery = true;
                             ResetActiveAmsConnection(clearMetadata: true);
                         }
+                    }
+
+                    if (resetBattery)
+                    {
+                        OnBatteryUpdated?.Invoke(this, null);
                     }
 
                     if (shouldNotify)
@@ -710,6 +744,7 @@ namespace MediaController
 
                     if (wasActiveOrAttempting)
                     {
+                        OnBatteryUpdated?.Invoke(this, null);
                         OnStatusMessage?.Invoke(this, "iPhone 已中斷連線，等候重連...");
                     }
                     return;
@@ -1101,6 +1136,7 @@ namespace MediaController
                         ClearBackoff(bleDev.DeviceId);
                         Logger.Log($"[GATT] AMS 握手完全成功！(MaxPdu={localSession?.MaxPduSize})");
                         OnStatusMessage?.Invoke(this, $"AMS 已連線: {bleDev.Name}");
+                        _ = SetupBatteryServiceAsync(bleDev, token);
                         return SetupOutcome.Connected;
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -1742,6 +1778,7 @@ namespace MediaController
                 _knownAmsDeviceIds.Clear();
                 _everAttemptedWake.Clear();
             }
+            OnBatteryUpdated?.Invoke(this, null);
 
             await _setupGate.WaitAsync();
             try
@@ -1800,6 +1837,183 @@ namespace MediaController
             string status = "🔗 已清除電腦舊配對！請在 iPhone 藍牙對電腦點「忘記此裝置」後重新配對";
             OnStatusMessage?.Invoke(this, status);
             return $"已解除 {unpairedCount}/{targets.Count} 個配對項目";
+        }
+
+        private async Task SetupBatteryServiceAsync(BluetoothLEDevice bleDev, CancellationToken token)
+        {
+            GattDeviceService? service = null;
+            GattCharacteristic? batteryChar = null;
+
+            try
+            {
+                if (_disposed || token.IsCancellationRequested) return;
+
+                var servicesResult = await GattStepAsync(
+                    "查詢 Battery 服務",
+                    () => bleDev.GetGattServicesForUuidAsync(BatteryServiceUuid, BluetoothCacheMode.Uncached),
+                    token,
+                    timeoutSeconds: 5.0);
+
+                foreach (var candidate in servicesResult.Services)
+                {
+                    if (service == null && candidate.Uuid == BatteryServiceUuid) service = candidate;
+                    else candidate.Dispose();
+                }
+
+                if (servicesResult.Status != GattCommunicationStatus.Success || service == null)
+                {
+                    Logger.Log($"[Battery] 裝置未提供 Battery Service ({servicesResult.Status})");
+                    return;
+                }
+
+                var charsResult = await GattStepAsync(
+                    "查詢 BatteryLevel 特徵碼",
+                    () => service.GetCharacteristicsForUuidAsync(BatteryLevelCharUuid, BluetoothCacheMode.Uncached),
+                    token,
+                    timeoutSeconds: 5.0);
+
+                if (charsResult.Status != GattCommunicationStatus.Success)
+                {
+                    Logger.Log($"[Battery] 查詢 BatteryLevel 特徵碼失敗 ({charsResult.Status})");
+                    return;
+                }
+
+                batteryChar = charsResult.Characteristics.FirstOrDefault(c => c.Uuid == BatteryLevelCharUuid);
+                if (batteryChar == null)
+                {
+                    Logger.Log("[Battery] 找不到 BatteryLevel (0x2A19) 特徵碼");
+                    return;
+                }
+
+                if (batteryChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Read))
+                {
+                    var readRes = await GattStepAsync(
+                        "讀取初始手機電量",
+                        () => batteryChar.ReadValueAsync(BluetoothCacheMode.Uncached),
+                        token,
+                        timeoutSeconds: 5.0);
+
+                    if (readRes.Status == GattCommunicationStatus.Success)
+                    {
+                        UpdateBatteryFromBuffer(readRes.Value, "Read");
+                    }
+                    else
+                    {
+                        Logger.Log($"[Battery] 讀取初始電量失敗: {readRes.Status}");
+                    }
+                }
+
+                if (batteryChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Notify))
+                {
+                    batteryChar.ValueChanged += BatteryChar_ValueChanged;
+                    var cccdRes = await GattStepAsync(
+                        "BatteryLevel 通知訂閱",
+                        () => batteryChar.WriteClientCharacteristicConfigurationDescriptorAsync(
+                            GattClientCharacteristicConfigurationDescriptorValue.Notify),
+                        token,
+                        timeoutSeconds: 5.0);
+
+                    if (cccdRes != GattCommunicationStatus.Success)
+                    {
+                        Logger.Log($"[Battery] 訂閱電量通知失敗 ({cccdRes})，將依賴定時輪詢更新");
+                    }
+                }
+
+                lock (_stateLock)
+                {
+                    if (_disposed ||
+                        token.IsCancellationRequested ||
+                        !ReferenceEquals(bleDev, _activeBleDevice) ||
+                        _remoteCommandChar == null)
+                    {
+                        return;
+                    }
+
+                    if (_batteryChar != null)
+                    {
+                        _batteryChar.ValueChanged -= BatteryChar_ValueChanged;
+                    }
+                    _batteryService?.Dispose();
+
+                    _batteryService = service;
+                    _batteryChar = batteryChar;
+                    service = null;
+                    batteryChar = null;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 連線已變更或中斷，安靜略過
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Battery] 設定手機電量監控略過: {ex.Message}");
+            }
+            finally
+            {
+                if (batteryChar != null)
+                {
+                    batteryChar.ValueChanged -= BatteryChar_ValueChanged;
+                }
+                service?.Dispose();
+            }
+        }
+
+        private void BatteryChar_ValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
+        {
+            try
+            {
+                UpdateBatteryFromBuffer(args.CharacteristicValue, "Notify");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Battery] 處理電量通知異常: {ex.Message}");
+            }
+        }
+
+        private void UpdateBatteryFromBuffer(IBuffer? buffer, string source)
+        {
+            if (buffer == null) return;
+            byte[] data = buffer.ToArray();
+            if (data.Length == 0) return;
+
+            int level = Math.Clamp((int)data[0], 0, 100);
+            lock (_stateLock)
+            {
+                _batteryLevel = level;
+            }
+            Logger.Log($"[Battery] 手機電量 ({source}): {level}%");
+            OnBatteryUpdated?.Invoke(this, level);
+        }
+
+        public async Task RefreshBatteryAsync()
+        {
+            if (_disposed || !IsAmsConnected) return;
+
+            GattCharacteristic? batteryChar;
+            lock (_stateLock)
+            {
+                batteryChar = _batteryChar;
+            }
+
+            if (batteryChar == null ||
+                !batteryChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Read))
+            {
+                return;
+            }
+
+            try
+            {
+                var res = await batteryChar.ReadValueAsync(BluetoothCacheMode.Uncached);
+                if (res.Status == GattCommunicationStatus.Success)
+                {
+                    UpdateBatteryFromBuffer(res.Value, "Poll");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Battery] 輪詢電量異常: {ex.Message}");
+            }
         }
 
         public void Dispose()

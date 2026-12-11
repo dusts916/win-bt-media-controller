@@ -2,6 +2,7 @@ using System;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace MediaController
@@ -77,6 +78,7 @@ namespace MediaController
             _mediaManager.MediaInfoUpdated += MediaManager_MediaInfoUpdated;
             _mediaManager.PlaybackStateUpdated += MediaManager_PlaybackStateUpdated;
             _mediaManager.StatusUpdated += MediaManager_StatusUpdated;
+            _mediaManager.BatteryLevelUpdated += MediaManager_BatteryLevelUpdated;
 
             await _mediaManager.InitializeAsync();
         }
@@ -161,6 +163,27 @@ namespace MediaController
             Dispatcher.BeginInvoke(() =>
             {
                 UpdatePlayPauseButton(isPlaying);
+            });
+        }
+
+        private void MediaManager_BatteryLevelUpdated(object? sender, int? batteryLevel)
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!batteryLevel.HasValue)
+                {
+                    TxtBattery.Text = "🔋 --%";
+                    TxtBattery.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#6C7086"));
+                    BatteryBadge.ToolTip = "手機即時電量（尚未連線或裝置未提供電量服務）";
+                    return;
+                }
+
+                int pct = Math.Clamp(batteryLevel.Value, 0, 100);
+                TxtBattery.Text = $"🔋 {pct}%";
+                string colorHex = pct <= 20 ? "#F38BA8" : (pct <= 50 ? "#F9E2AF" : "#A6E3A1");
+                TxtBattery.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colorHex));
+                BatteryBadge.ToolTip = $"iPhone 即時電量：{pct}%";
             });
         }
 
