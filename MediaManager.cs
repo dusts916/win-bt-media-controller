@@ -207,6 +207,9 @@ namespace MediaController
         public Task<string> UnpairPhoneAndResetBleAsync(Guid? containerId, string name) =>
             _btManager.UnpairPhoneAndResetBleAsync(containerId, name);
 
+        public Task<bool> ScanAndPairIphoneBleAsync() =>
+            _btManager.ScanAndPairNearbyIphoneBleAsync(targetPhoneName: null, isAutoAssist: false);
+
         public void Dispose()
         {
             _pollTimer?.Stop();

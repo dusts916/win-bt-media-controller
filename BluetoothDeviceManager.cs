@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -8,6 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Devices.Bluetooth;
+using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Devices.Enumeration;
 using Windows.Devices.Radios;
@@ -71,14 +73,38 @@ namespace MediaController
         private readonly SemaphoreSlim _setupGate = new(1, 1);
         private readonly SemaphoreSlim _peripheralGate = new(1, 1);
         private readonly SemaphoreSlim _radioResetGate = new(1, 1);
+        private readonly SemaphoreSlim _blePairGate = new(1, 1);
         private readonly object _stateLock = new();
         private CancellationTokenSource _connectionLifetime = new();
         private GattServiceProvider? _peripheralProvider;
         private GattLocalCharacteristic? _peripheralChar;
         private bool _peripheralAdvertisingStarted;
         private bool _autoRadioResetUsed;
+        private bool _autoClassicBleAssistUsed;
         private bool _gattQueuePoisoned;
         private bool _disposed;
+
+        private sealed class ClassicPhoneInfo
+        {
+            public string Id { get; init; } = "";
+            public string Name { get; init; } = "";
+            public ulong Address { get; init; }
+            public Guid? ContainerId { get; init; }
+            public bool IsConnected { get; init; }
+        }
+
+        private sealed class BleAdvCandidate
+        {
+            public ulong Address;
+            public BluetoothAddressType AddressType;
+            public short MaxRssi = short.MinValue;
+            public string LocalName = "";
+            public bool IsConnectable;
+            public bool IsApple;
+            public bool HasAppleNearbyInfo;
+            public bool IsAppleAccessoryBeacon;
+            public bool AdvertisesAms;
+        }
 
         public event EventHandler<BleMediaInfoEventArgs>? OnMediaUpdated;
         public event EventHandler<string>? OnStatusMessage;
@@ -211,6 +237,7 @@ namespace MediaController
             if (!await _scanGate.WaitAsync(0)) return;
 
             bool triggerAutoRadioReset = false;
+            string? autoBlePairTargetName = null;
 
             try
             {
@@ -233,10 +260,16 @@ namespace MediaController
                     BluetoothLEDevice.GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus.Connected),
                     aepProps);
 
+                var pairedBleContainerIds = new HashSet<Guid>();
                 var mergedMap = new Dictionary<string, DeviceInformation>(StringComparer.Ordinal);
                 foreach (var info in pairedDevices)
                 {
                     mergedMap[info.Id] = info;
+                    if (info.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var rawCid) &&
+                        rawCid is Guid bleCid)
+                    {
+                        pairedBleContainerIds.Add(bleCid);
+                    }
                 }
                 foreach (var info in connectedDevices)
                 {
@@ -252,20 +285,6 @@ namespace MediaController
                 var amsContainerIds = await GetCachedAmsContainerIdsAsync();
 
                 var candidates = await SyncTrackedDevicesAsync(discoveredDevices, amsContainerIds, force);
-                if (candidates.Count == 0)
-                {
-                    if (discoveredDevices.Count == 0)
-                    {
-                        OnStatusMessage?.Invoke(this, "📡 BLE 廣播已就緒，請在 iPhone 藍芽設定配對或連線電腦...");
-                    }
-                    return;
-                }
-
-                // 排序：1. 已知有 AMS 快取  2. 目前 ConnectionStatus == Connected  3. 其他裝置
-                var ordered = candidates
-                    .OrderByDescending(d => IsKnownAmsDevice(d.DeviceId))
-                    .ThenByDescending(d => d.ConnectionStatus == BluetoothConnectionStatus.Connected)
-                    .ToList();
 
                 bool anyUnreachableWhileConnected = false;
                 bool anyStuckAtBaseMtu = false;
@@ -275,31 +294,40 @@ namespace MediaController
                     poisoned = _gattQueuePoisoned;
                 }
 
-                foreach (var bleDev in ordered)
+                if (candidates.Count > 0)
                 {
-                    if (_disposed || IsAmsConnected) return;
+                    // 排序：1. 已知有 AMS 快取  2. 目前 ConnectionStatus == Connected  3. 其他裝置
+                    var ordered = candidates
+                        .OrderByDescending(d => IsKnownAmsDevice(d.DeviceId))
+                        .ThenByDescending(d => d.ConnectionStatus == BluetoothConnectionStatus.Connected)
+                        .ToList();
 
-                    if (!force && IsInBackoff(bleDev.DeviceId))
+                    foreach (var bleDev in ordered)
                     {
-                        continue;
-                    }
+                        if (_disposed || IsAmsConnected) return;
 
-                    bool allowWake = (force && !poisoned) ||
-                                     (IsKnownAmsDevice(bleDev.DeviceId) && ConsumeInitialWakeQuota(bleDev.DeviceId));
-                    var outcome = await SetupAmsGattAsync(bleDev, expectedToken: null, forceUncachedOnRetry: true,
-                        allowWake: allowWake, respectBackoff: !force);
-                    if (outcome == SetupOutcome.Connected)
-                    {
-                        return;
-                    }
+                        if (!force && IsInBackoff(bleDev.DeviceId))
+                        {
+                            continue;
+                        }
 
-                    if (outcome == SetupOutcome.UnreachableWhileConnected)
-                    {
-                        anyUnreachableWhileConnected = true;
-                    }
-                    else if (outcome == SetupOutcome.StuckAtBaseMtu)
-                    {
-                        anyStuckAtBaseMtu = true;
+                        bool allowWake = (force && !poisoned) ||
+                                         (IsKnownAmsDevice(bleDev.DeviceId) && ConsumeInitialWakeQuota(bleDev.DeviceId));
+                        var outcome = await SetupAmsGattAsync(bleDev, expectedToken: null, forceUncachedOnRetry: true,
+                            allowWake: allowWake, respectBackoff: !force);
+                        if (outcome == SetupOutcome.Connected)
+                        {
+                            return;
+                        }
+
+                        if (outcome == SetupOutcome.UnreachableWhileConnected)
+                        {
+                            anyUnreachableWhileConnected = true;
+                        }
+                        else if (outcome == SetupOutcome.StuckAtBaseMtu)
+                        {
+                            anyStuckAtBaseMtu = true;
+                        }
                     }
                 }
 
@@ -332,7 +360,50 @@ namespace MediaController
                     }
                     else
                     {
-                        OnStatusMessage?.Invoke(this, "📡 BLE 廣播待命中，請確認 iPhone 藍芽已連線...");
+                        var classicOnlyPhones = await FindClassicOnlyPairedPhonesAsync(pairedBleContainerIds);
+                        if (classicOnlyPhones.Count > 0)
+                        {
+                            var phone = classicOnlyPhones[0];
+                            Logger.Log($"[BLE] 偵測到手機 '{phone.Name}' (Addr={phone.Address:X12}, ClassicConn={phone.IsConnected}, Container={phone.ContainerId}) 僅配對傳統藍牙，缺少 BLE 配對通道");
+
+                            if (phone.ContainerId.HasValue)
+                            {
+                                await TryPairSameContainerBleAsync(phone.ContainerId.Value);
+                            }
+
+                            if (!IsAmsConnected)
+                            {
+                                bool shouldRunActiveBlePair = force;
+                                if (!shouldRunActiveBlePair && phone.IsConnected)
+                                {
+                                    lock (_stateLock)
+                                    {
+                                        if (!_autoClassicBleAssistUsed)
+                                        {
+                                            _autoClassicBleAssistUsed = true;
+                                            shouldRunActiveBlePair = true;
+                                        }
+                                    }
+                                }
+
+                                if (shouldRunActiveBlePair)
+                                {
+                                    autoBlePairTargetName = phone.Name;
+                                }
+                                else
+                                {
+                                    OnStatusMessage?.Invoke(this, $"⚠️ {phone.Name} 僅連上傳統藍牙（無 BLE），請右鍵點「主動配對 iPhone BLE 通道」");
+                                }
+                            }
+                        }
+                        else if (discoveredDevices.Count == 0)
+                        {
+                            OnStatusMessage?.Invoke(this, "📡 BLE 廣播已就緒，請右鍵「主動配對 iPhone BLE 通道」或在手機配對電腦...");
+                        }
+                        else
+                        {
+                            OnStatusMessage?.Invoke(this, "📡 BLE 廣播待命中，請確認 iPhone 藍芽已連線...");
+                        }
                     }
                 }
             }
@@ -348,6 +419,484 @@ namespace MediaController
             if (triggerAutoRadioReset && !_disposed && !IsAmsConnected)
             {
                 await ResetBluetoothRadioAsync("首次偵測到 BLE GATT MTU=23 逾時死鎖");
+            }
+            else if (autoBlePairTargetName != null && !_disposed && !IsAmsConnected)
+            {
+                await ScanAndPairNearbyIphoneBleAsync(autoBlePairTargetName, isAutoAssist: !force);
+            }
+        }
+
+        private static bool IsLikelyPhoneName(string? name) =>
+            !string.IsNullOrWhiteSpace(name) &&
+            (name.Contains("iPhone", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("iOS", StringComparison.OrdinalIgnoreCase));
+
+        private static async Task<T> WithTimeoutAsync<T>(IAsyncOperation<T> operation, double timeoutSeconds)
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+            return await operation.AsTask(cts.Token);
+        }
+
+        private static async Task<List<ClassicPhoneInfo>> FindClassicOnlyPairedPhonesAsync(HashSet<Guid> pairedBleContainerIds)
+        {
+            var result = new List<ClassicPhoneInfo>();
+            try
+            {
+                string[] props =
+                {
+                    "System.Devices.Aep.ContainerId",
+                    "System.Devices.Aep.IsConnected"
+                };
+                var classicPaired = await DeviceInformation.FindAllAsync(
+                    BluetoothDevice.GetDeviceSelectorFromPairingState(true),
+                    props);
+
+                foreach (var info in classicPaired)
+                {
+                    Guid? cid = null;
+                    if (info.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var rawCid) && rawCid is Guid g)
+                    {
+                        cid = g;
+                    }
+
+                    if (cid.HasValue && pairedBleContainerIds.Contains(cid.Value))
+                    {
+                        continue;
+                    }
+
+                    bool aepConn = info.Properties.TryGetValue("System.Devices.Aep.IsConnected", out var rawConn) &&
+                                   rawConn is bool b && b;
+
+                    try
+                    {
+                        using var classicDev = await BluetoothDevice.FromIdAsync(info.Id);
+                        if (classicDev == null) continue;
+
+                        bool isPhone = classicDev.ClassOfDevice?.MajorClass == BluetoothMajorClass.Phone ||
+                                       IsLikelyPhoneName(classicDev.Name) ||
+                                       IsLikelyPhoneName(info.Name);
+                        if (!isPhone) continue;
+
+                        string name = !string.IsNullOrWhiteSpace(classicDev.Name)
+                            ? classicDev.Name
+                            : (string.IsNullOrWhiteSpace(info.Name) ? "iPhone" : info.Name);
+
+                        result.Add(new ClassicPhoneInfo
+                        {
+                            Id = info.Id,
+                            Name = name,
+                            Address = classicDev.BluetoothAddress,
+                            ContainerId = cid,
+                            IsConnected = classicDev.ConnectionStatus == BluetoothConnectionStatus.Connected || aepConn
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"[BLE] 檢查傳統藍牙裝置 '{info.Name}' 失敗: {ex.Message}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[BLE] 查詢傳統藍牙已配對手機失敗: {ex.Message}");
+            }
+
+            return result
+                .OrderByDescending(p => p.IsConnected)
+                .ToList();
+        }
+
+        private BluetoothLEDevice RegisterTrackedBleDevice(BluetoothLEDevice bleDev, bool markKnownAms)
+        {
+            bool duplicate = false;
+            BluetoothLEDevice tracked;
+            lock (_stateLock)
+            {
+                if (_trackedDevices.TryGetValue(bleDev.DeviceId, out var existing))
+                {
+                    duplicate = true;
+                    tracked = existing;
+                }
+                else
+                {
+                    _trackedDevices[bleDev.DeviceId] = bleDev;
+                    bleDev.ConnectionStatusChanged += BleDev_ConnectionStatusChanged;
+                    tracked = bleDev;
+                }
+
+                if (markKnownAms)
+                {
+                    _knownAmsDeviceIds.Add(tracked.DeviceId);
+                }
+            }
+
+            if (duplicate)
+            {
+                bleDev.Dispose();
+            }
+
+            return tracked;
+        }
+
+        private async Task TryPairSameContainerBleAsync(Guid containerId)
+        {
+            try
+            {
+                string selector = BluetoothLEDevice.GetDeviceSelectorFromPairingState(false) +
+                                  $" AND System.Devices.Aep.ContainerId:=\"{{{containerId}}}\"";
+                var sameContainerUnpaired = await DeviceInformation.FindAllAsync(selector);
+                if (sameContainerUnpaired.Count == 0) return;
+
+                Logger.Log($"[BLEPair] 在同 ContainerId={containerId} 找到 {sameContainerUnpaired.Count} 個未配對 BLE 節點，嘗試配對...");
+                foreach (var bleInfo in sameContainerUnpaired)
+                {
+                    if (_disposed || IsAmsConnected) return;
+
+                    BluetoothLEDevice? bleDev = null;
+                    try
+                    {
+                        bleDev = await BluetoothLEDevice.FromIdAsync(bleInfo.Id);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"[BLEPair] 開啟同容器 BLE 節點失敗: {ex.Message}");
+                        continue;
+                    }
+
+                    if (bleDev == null) continue;
+
+                    var pairStatus = await TryPairBleDeviceAsync(bleDev);
+                    if (pairStatus == DevicePairingResultStatus.Paired ||
+                        pairStatus == DevicePairingResultStatus.AlreadyPaired)
+                    {
+                        var tracked = RegisterTrackedBleDevice(bleDev, markKnownAms: false);
+                        var outcome = await SetupAmsGattAsync(tracked, expectedToken: null, forceUncachedOnRetry: true,
+                            allowWake: true, respectBackoff: false);
+                        if (outcome == SetupOutcome.Connected || IsAmsConnected)
+                        {
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        bleDev.Dispose();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[BLEPair] 同容器 BLE 查詢/配對失敗: {ex.Message}");
+            }
+        }
+
+        public async Task<bool> ScanAndPairNearbyIphoneBleAsync(string? targetPhoneName = null, bool isAutoAssist = false)
+        {
+            if (_disposed) return false;
+            if (IsAmsConnected) return true;
+            if (!await _blePairGate.WaitAsync(0)) return false;
+
+            try
+            {
+                if (_disposed) return false;
+                if (IsAmsConnected) return true;
+
+                await EnsurePeripheralAdvertisingAsync();
+
+                if (string.IsNullOrWhiteSpace(targetPhoneName))
+                {
+                    var classicPhones = await FindClassicOnlyPairedPhonesAsync(new HashSet<Guid>());
+                    if (classicPhones.Count > 0)
+                    {
+                        targetPhoneName = classicPhones[0].Name;
+                    }
+                }
+
+                Logger.Log($"[BLEPair] 開始主動掃描附近可連線的 iPhone BLE 廣播 (TargetName='{targetPhoneName ?? ""}', Auto={isAutoAssist})...");
+                OnStatusMessage?.Invoke(this, "📲 正在搜尋附近的 iPhone BLE 訊號（請解鎖手機並打開藍牙設定畫面）...");
+
+                var candidates = new ConcurrentDictionary<ulong, BleAdvCandidate>();
+                var watcher = new BluetoothLEAdvertisementWatcher
+                {
+                    ScanningMode = BluetoothLEScanningMode.Active
+                };
+
+                TypedEventHandler<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementReceivedEventArgs> onReceived =
+                    (s, args) =>
+                    {
+                        var cand = candidates.GetOrAdd(args.BluetoothAddress, addr => new BleAdvCandidate
+                        {
+                            Address = addr,
+                            AddressType = args.BluetoothAddressType
+                        });
+
+                        lock (cand)
+                        {
+                            if (args.BluetoothAddressType != BluetoothAddressType.Unspecified)
+                            {
+                                cand.AddressType = args.BluetoothAddressType;
+                            }
+                            cand.IsConnectable |= args.IsConnectable;
+                            if (args.RawSignalStrengthInDBm > cand.MaxRssi)
+                            {
+                                cand.MaxRssi = args.RawSignalStrengthInDBm;
+                            }
+                            if (!string.IsNullOrWhiteSpace(args.Advertisement.LocalName))
+                            {
+                                cand.LocalName = args.Advertisement.LocalName;
+                            }
+                            if (args.Advertisement.ServiceUuids.Contains(AmsServiceUuid))
+                            {
+                                cand.AdvertisesAms = true;
+                            }
+
+                            foreach (var m in args.Advertisement.ManufacturerData)
+                            {
+                                if (m.CompanyId != 0x004C) continue;
+                                cand.IsApple = true;
+                                byte[] bytes = m.Data.ToArray();
+                                if (bytes.Length >= 1)
+                                {
+                                    if (bytes[0] == 0x10)
+                                    {
+                                        cand.HasAppleNearbyInfo = true;
+                                    }
+                                    else if (bytes[0] == 0x07 || bytes[0] == 0x12 || bytes[0] == 0x19)
+                                    {
+                                        cand.IsAppleAccessoryBeacon = true;
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                watcher.Received += onReceived;
+                try
+                {
+                    watcher.Start();
+                    await Task.Delay(5500);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"[BLEPair] 啟動 BLE 掃描失敗: {ex.Message}");
+                    OnStatusMessage?.Invoke(this, $"⚠️ 無法掃描 BLE 裝置: {ex.Message}");
+                    return false;
+                }
+                finally
+                {
+                    try { watcher.Stop(); } catch { }
+                    watcher.Received -= onReceived;
+                }
+
+                if (_disposed) return false;
+
+                var ranked = candidates.Values
+                    .Where(c => c.IsConnectable && c.MaxRssi >= -82)
+                    .Where(c => c.AdvertisesAms ||
+                                c.HasAppleNearbyInfo ||
+                                (c.IsApple && !c.IsAppleAccessoryBeacon) ||
+                                IsLikelyPhoneName(c.LocalName) ||
+                                (!string.IsNullOrWhiteSpace(targetPhoneName) &&
+                                 string.Equals(c.LocalName, targetPhoneName, StringComparison.OrdinalIgnoreCase)))
+                    .OrderByDescending(c => !string.IsNullOrWhiteSpace(targetPhoneName) &&
+                                            string.Equals(c.LocalName, targetPhoneName, StringComparison.OrdinalIgnoreCase))
+                    .ThenByDescending(c => c.AdvertisesAms)
+                    .ThenByDescending(c => IsLikelyPhoneName(c.LocalName))
+                    .ThenByDescending(c => c.HasAppleNearbyInfo)
+                    .ThenByDescending(c => c.MaxRssi)
+                    .Take(4)
+                    .ToList();
+
+                Logger.Log($"[BLEPair] 掃描到 {candidates.Count} 個 BLE 廣播，篩選出 {ranked.Count} 個候選");
+                foreach (var c in ranked)
+                {
+                    Logger.Log($"[BLEPair] 候選: Addr={c.Address:X12}, Type={c.AddressType}, RSSI={c.MaxRssi}, Name='{c.LocalName}', Apple={c.IsApple}, Nearby={c.HasAppleNearbyInfo}, AdvAms={c.AdvertisesAms}");
+                }
+
+                bool sawRejectedOrAssoc = false;
+                DevicePairingResultStatus lastFailStatus = DevicePairingResultStatus.Failed;
+
+                foreach (var cand in ranked)
+                {
+                    if (_disposed || IsAmsConnected) break;
+
+                    BluetoothLEDevice? bleDev = null;
+                    try
+                    {
+                        bleDev = await WithTimeoutAsync(
+                            BluetoothLEDevice.FromBluetoothAddressAsync(cand.Address, cand.AddressType),
+                            timeoutSeconds: 4.0);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"[BLEPair] 無法開啟 BLE 候選 {cand.Address:X12}: {ex.Message}");
+                        continue;
+                    }
+
+                    if (bleDev == null) continue;
+
+                    bool keepOwnership = false;
+                    try
+                    {
+                        bool hasAms = false;
+                        try
+                        {
+                            var probe = await WithTimeoutAsync(
+                                bleDev.GetGattServicesForUuidAsync(AmsServiceUuid, BluetoothCacheMode.Uncached),
+                                timeoutSeconds: 4.5);
+                            int count = probe.Services.Count;
+                            var status = probe.Status;
+                            foreach (var svc in probe.Services)
+                            {
+                                svc.Dispose();
+                            }
+                            Logger.Log($"[BLEPair] 探測 '{bleDev.Name}' ({cand.Address:X12}) AMS: Status={status}, Count={count}");
+                            hasAms = (status == GattCommunicationStatus.Success && count > 0) ||
+                                     status == GattCommunicationStatus.AccessDenied;
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Log($"[BLEPair] 探測 '{bleDev.Name}' ({cand.Address:X12}) AMS 略過: {ex.Message}");
+                        }
+
+                        bool exactName = !string.IsNullOrWhiteSpace(targetPhoneName) &&
+                                         string.Equals(bleDev.Name, targetPhoneName, StringComparison.OrdinalIgnoreCase);
+
+                        if (!hasAms && !exactName)
+                        {
+                            Logger.Log($"[BLEPair] 略過非 AMS 候選 '{bleDev.Name}' ({cand.Address:X12})");
+                            continue;
+                        }
+
+                        var pairStatus = await TryPairBleDeviceAsync(bleDev);
+                        if (pairStatus == DevicePairingResultStatus.Paired ||
+                            pairStatus == DevicePairingResultStatus.AlreadyPaired)
+                        {
+                            var tracked = RegisterTrackedBleDevice(bleDev, markKnownAms: true);
+                            keepOwnership = ReferenceEquals(tracked, bleDev);
+
+                            var outcome = await SetupAmsGattAsync(tracked, expectedToken: null,
+                                forceUncachedOnRetry: true, allowWake: true, respectBackoff: false);
+                            if (outcome == SetupOutcome.Connected || IsAmsConnected)
+                            {
+                                return true;
+                            }
+
+                            await Task.Delay(1000);
+                            await ScanAndConnectPairedDevicesAsync(force: false);
+                            if (IsAmsConnected)
+                            {
+                                return true;
+                            }
+                        }
+                        else
+                        {
+                            sawRejectedOrAssoc = true;
+                            lastFailStatus = pairStatus;
+                        }
+                    }
+                    finally
+                    {
+                        if (!keepOwnership)
+                        {
+                            bleDev.Dispose();
+                        }
+                    }
+                }
+
+                if (!IsAmsConnected)
+                {
+                    if (sawRejectedOrAssoc)
+                    {
+                        if (lastFailStatus == DevicePairingResultStatus.RemoteDeviceHasAssociation ||
+                            lastFailStatus == DevicePairingResultStatus.ConnectionRejected ||
+                            lastFailStatus == DevicePairingResultStatus.AuthenticationFailure)
+                        {
+                            OnStatusMessage?.Invoke(this, $"⚠️ iPhone 拒絕 BLE 配對 ({lastFailStatus})：請右鍵「解除手機舊配對」並在手機忘記此電腦後重試");
+                        }
+                        else
+                        {
+                            OnStatusMessage?.Invoke(this, $"⚠️ iPhone BLE 配對未完成 ({lastFailStatus})，請解鎖手機後右鍵重試");
+                        }
+                    }
+                    else if (ranked.Count == 0)
+                    {
+                        OnStatusMessage?.Invoke(this, "⚠️ 未掃描到附近的 iPhone BLE，請解鎖手機並打開「設定 ➔ 藍牙」畫面後右鍵重試");
+                    }
+                    else
+                    {
+                        OnStatusMessage?.Invoke(this, "⚠️ 未找到提供 AMS 的 iPhone，請解鎖手機並打開「設定 ➔ 藍牙」畫面後右鍵重試");
+                    }
+                }
+
+                return IsAmsConnected;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[BLEPair] 主動 BLE 配對異常: {ex}");
+                OnStatusMessage?.Invoke(this, $"⚠️ BLE 配對異常: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                _blePairGate.Release();
+            }
+        }
+
+        private async Task<DevicePairingResultStatus> TryPairBleDeviceAsync(BluetoothLEDevice bleDev)
+        {
+            var devInfo = bleDev.DeviceInformation ?? await DeviceInformation.CreateFromIdAsync(bleDev.DeviceId);
+            if (devInfo?.Pairing == null)
+            {
+                return DevicePairingResultStatus.Failed;
+            }
+
+            if (devInfo.Pairing.IsPaired)
+            {
+                return DevicePairingResultStatus.AlreadyPaired;
+            }
+
+            TypedEventHandler<DeviceInformationCustomPairing, DevicePairingRequestedEventArgs> handler =
+                (sender, args) =>
+                {
+                    Logger.Log($"[BLEPair] PairingRequested: Kind={args.PairingKind}, Pin='{args.Pin}'");
+                    if (args.PairingKind == DevicePairingKinds.ConfirmPinMatch && !string.IsNullOrEmpty(args.Pin))
+                    {
+                        OnStatusMessage?.Invoke(this, $"📲 請在 iPhone 點「配對」（驗證碼: {args.Pin}）");
+                    }
+                    else
+                    {
+                        OnStatusMessage?.Invoke(this, "📲 請在 iPhone 跳出的視窗點選「配對」...");
+                    }
+                    args.Accept();
+                };
+
+            devInfo.Pairing.Custom.PairingRequested += handler;
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                string label = string.IsNullOrWhiteSpace(bleDev.Name) ? "iPhone" : bleDev.Name;
+                OnStatusMessage?.Invoke(this, $"📲 已向 {label} 發送 BLE 配對請求，請留意手機螢幕並點「配對」...");
+
+                var res = await devInfo.Pairing.Custom.PairAsync(
+                    DevicePairingKinds.ConfirmOnly | DevicePairingKinds.ConfirmPinMatch,
+                    DevicePairingProtectionLevel.Encryption).AsTask(cts.Token);
+
+                Logger.Log($"[BLEPair] PairAsync 完成: Status={res.Status}, Protection={res.ProtectionLevelUsed}");
+                return res.Status;
+            }
+            catch (OperationCanceledException)
+            {
+                Logger.Log("[BLEPair] PairAsync 等待 25 秒逾時");
+                return DevicePairingResultStatus.AuthenticationTimeout;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[BLEPair] PairAsync 異常: {ex.Message}");
+                return DevicePairingResultStatus.Failed;
+            }
+            finally
+            {
+                devInfo.Pairing.Custom.PairingRequested -= handler;
             }
         }
 
@@ -1737,9 +2286,14 @@ namespace MediaController
 
         public async Task<(Guid? ContainerId, string Name)> FindTargetPhoneContainerAsync()
         {
-            var paired = await DeviceInformation.FindAllAsync(
+            string[] props = { "System.Devices.Aep.ContainerId" };
+            var blePaired = await DeviceInformation.FindAllAsync(
                 BluetoothLEDevice.GetDeviceSelectorFromPairingState(true),
-                new[] { "System.Devices.Aep.ContainerId" });
+                props);
+            var classicPaired = await DeviceInformation.FindAllAsync(
+                BluetoothDevice.GetDeviceSelectorFromPairingState(true),
+                props);
+            var amsContainerIds = await GetCachedAmsContainerIdsAsync();
 
             DeviceInformation? chosen = null;
             string? activeId;
@@ -1750,19 +2304,51 @@ namespace MediaController
 
             if (activeId != null)
             {
-                chosen = paired.FirstOrDefault(d => string.Equals(d.Id, activeId, StringComparison.Ordinal));
+                chosen = blePaired.FirstOrDefault(d => string.Equals(d.Id, activeId, StringComparison.Ordinal));
             }
 
-            chosen ??= paired.FirstOrDefault(d => IsKnownAmsDevice(d.Id)) ?? paired.FirstOrDefault();
+            chosen ??= blePaired.FirstOrDefault(d =>
+                IsKnownAmsDevice(d.Id) ||
+                (d.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var raw) &&
+                 raw is Guid cid &&
+                 amsContainerIds.Contains(cid)));
+
+            if (chosen == null)
+            {
+                foreach (var info in classicPaired)
+                {
+                    try
+                    {
+                        using var classicDev = await BluetoothDevice.FromIdAsync(info.Id);
+                        if (classicDev?.ClassOfDevice?.MajorClass == BluetoothMajorClass.Phone ||
+                            IsLikelyPhoneName(classicDev?.Name) ||
+                            IsLikelyPhoneName(info.Name))
+                        {
+                            chosen = info;
+                            break;
+                        }
+                    }
+                    catch
+                    {
+                        if (IsLikelyPhoneName(info.Name))
+                        {
+                            chosen = info;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            chosen ??= blePaired.FirstOrDefault(d => IsLikelyPhoneName(d.Name)) ?? blePaired.FirstOrDefault();
             if (chosen == null)
             {
                 return (null, "");
             }
 
             Guid? containerId = null;
-            if (chosen.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var raw) && raw is Guid cid)
+            if (chosen.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var rawCid) && rawCid is Guid targetCid)
             {
-                containerId = cid;
+                containerId = targetCid;
             }
 
             return (containerId, chosen.Name ?? "");
@@ -1777,6 +2363,7 @@ namespace MediaController
                 ResetActiveAmsConnection(clearMetadata: true);
                 _knownAmsDeviceIds.Clear();
                 _everAttemptedWake.Clear();
+                _autoClassicBleAssistUsed = false;
             }
             OnBatteryUpdated?.Invoke(this, null);
 
@@ -2055,6 +2642,7 @@ namespace MediaController
             _setupGate.Dispose();
             _peripheralGate.Dispose();
             _radioResetGate.Dispose();
+            _blePairGate.Dispose();
         }
     }
 }

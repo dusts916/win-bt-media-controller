@@ -241,6 +241,12 @@ namespace MediaController
             await _mediaManager.ResetBluetoothRadioAsync();
         }
 
+        private async void MenuPairBle_Click(object sender, RoutedEventArgs e)
+        {
+            Logger.Log("[UI] 使用者手動點擊主動配對 iPhone BLE 通道");
+            await _mediaManager.ScanAndPairIphoneBleAsync();
+        }
+
         private async void MenuUnpairReset_Click(object sender, RoutedEventArgs e)
         {
             Logger.Log("[UI] 使用者手動點擊解除手機舊配對並重建 BLE 廣播");
@@ -256,7 +262,7 @@ namespace MediaController
             var confirm = MessageBox.Show(
                 this,
                 $"即將在 Windows 解除「{displayName}」的藍牙配對並軟重置電腦藍牙（不會影響其他藍牙滑鼠或耳機）。\n\n" +
-                $"完成後，請同時在 iPhone「設定 ➔ 藍牙」對這台電腦點 ⓘ ➔「忘記此裝置設定」，再重新配對連線。\n\n是否繼續？",
+                $"完成後，請同時在 iPhone「設定 ➔ 藍牙」對這台電腦點 ⓘ ➔「忘記此裝置設定」，接著直接右鍵點「📲 主動配對 iPhone BLE 通道」即可連線。\n\n是否繼續？",
                 "解除舊配對並重建 BLE 廣播",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question);
