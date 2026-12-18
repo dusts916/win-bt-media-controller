@@ -20,11 +20,17 @@ namespace MediaController
         private DateTime _lastRefreshTime = DateTime.MinValue;
         private double _lastSentVolumeSliderValue = 50;
         private bool _isUpdatingVolumeSlider;
+        private long _amsVolumeUpdateSeq;
+        private bool _isSendingSliderVolume;
+        private double? _pendingAmsVolume;
         private double _playbackElapsedSeconds;
         private double _playbackDurationSeconds;
         private double _playbackRate;
         private DateTime _lastPlaybackSyncTime = DateTime.UtcNow;
+        private DateTime _lastPlaybackSampleTimestampUtc = DateTime.MinValue;
+        private long _lastAppliedBleSequence;
         private string _progressTrackTitle = "";
+        private string _progressTrackArtist = "";
 
         public MainWindow()
         {
@@ -59,20 +65,8 @@ namespace MediaController
             _hotkeyManager.OnPreviousPressed += async () => await _mediaManager.PreviousAsync();
             _hotkeyManager.OnNextPressed += async () => await _mediaManager.NextAsync();
             _hotkeyManager.OnPlayPausePressed += async () => await _mediaManager.TogglePlayPauseAsync();
-            _hotkeyManager.OnVolumeUpPressed += async () =>
-            {
-                if (await _mediaManager.VolumeUpAsync())
-                {
-                    UpdateVolumeSliderIndicator(5);
-                }
-            };
-            _hotkeyManager.OnVolumeDownPressed += async () =>
-            {
-                if (await _mediaManager.VolumeDownAsync())
-                {
-                    UpdateVolumeSliderIndicator(-5);
-                }
-            };
+            _hotkeyManager.OnVolumeUpPressed += async () => await AdjustVolumeStepAsync(increase: true);
+            _hotkeyManager.OnVolumeDownPressed += async () => await AdjustVolumeStepAsync(increase: false);
 
             // 監聽媒體更新
             _mediaManager.MediaInfoUpdated += MediaManager_MediaInfoUpdated;
@@ -94,6 +88,16 @@ namespace MediaController
                     status.StartsWith("🔊", StringComparison.Ordinal) ||
                     status.StartsWith("🔉", StringComparison.Ordinal) ||
                     string.Equals(status, "Log 已清空", StringComparison.Ordinal);
+
+                bool isPassiveBroadcastStatus = status.StartsWith("📡", StringComparison.Ordinal);
+                bool hasStickyWarning =
+                    _currentArtistText.StartsWith("⚠️", StringComparison.Ordinal) ||
+                    _currentArtistText.StartsWith("🔗", StringComparison.Ordinal);
+
+                if (isPassiveBroadcastStatus && hasStickyWarning && !_mediaManager.HasActiveMedia)
+                {
+                    return;
+                }
 
                 if (!isTransientToast && !_mediaManager.HasActiveMedia)
                 {
@@ -124,6 +128,25 @@ namespace MediaController
             if (Dispatcher.HasShutdownStarted) return;
             Dispatcher.BeginInvoke(() =>
             {
+                if (e.IsArtworkOnly)
+                {
+                    if (string.Equals(_progressTrackTitle, e.Title, StringComparison.Ordinal) &&
+                        string.Equals(_progressTrackArtist, e.Artist, StringComparison.Ordinal))
+                    {
+                        UpdateArtworkDisplay(e.Thumbnail);
+                    }
+                    return;
+                }
+
+                if (e.Sequence > 0)
+                {
+                    if (e.Sequence < _lastAppliedBleSequence)
+                    {
+                        return;
+                    }
+                    _lastAppliedBleSequence = e.Sequence;
+                }
+
                 TxtTitle.Text = e.Title;
                 _currentArtistText = string.IsNullOrEmpty(e.Album) ? e.Artist : $"{e.Artist} • {e.Album}";
 
@@ -133,19 +156,7 @@ namespace MediaController
                     TxtArtist.Text = _currentArtistText;
                 }
 
-                if (e.Thumbnail != null)
-                {
-                    ImgCover.Source = e.Thumbnail;
-                    CoverPlaceholder.Visibility = Visibility.Collapsed;
-                    ImgCover.Visibility = Visibility.Visible;
-                }
-                else
-                {
-                    ImgCover.Source = null;
-                    CoverPlaceholder.Visibility = Visibility.Visible;
-                    ImgCover.Visibility = Visibility.Collapsed;
-                }
-
+                UpdateArtworkDisplay(e.Thumbnail);
                 UpdatePlayPauseButton(e.IsPlaying);
 
                 if (e.Volume.HasValue)
@@ -157,12 +168,38 @@ namespace MediaController
             });
         }
 
+        private void UpdateArtworkDisplay(System.Windows.Media.Imaging.BitmapImage? thumbnail)
+        {
+            if (thumbnail != null)
+            {
+                ImgCover.Source = thumbnail;
+                CoverPlaceholder.Visibility = Visibility.Collapsed;
+                ImgCover.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                ImgCover.Source = null;
+                CoverPlaceholder.Visibility = Visibility.Visible;
+                ImgCover.Visibility = Visibility.Collapsed;
+            }
+        }
+
         private void MediaManager_PlaybackStateUpdated(object? sender, bool isPlaying)
         {
             if (Dispatcher.HasShutdownStarted) return;
             Dispatcher.BeginInvoke(() =>
             {
                 UpdatePlayPauseButton(isPlaying);
+                FoldPlaybackProgress(DateTime.UtcNow);
+                if (!isPlaying)
+                {
+                    _playbackRate = 0;
+                }
+                else if (_playbackRate <= 0)
+                {
+                    _playbackRate = 1.0;
+                }
+                UpdatePlaybackProgress();
             });
         }
 
@@ -253,8 +290,16 @@ namespace MediaController
             var (containerId, name) = await _mediaManager.FindTargetPhoneContainerAsync();
             if (containerId == null && string.IsNullOrEmpty(name))
             {
-                MediaManager_StatusUpdated(this, "目前沒有已配對的 BLE 手機裝置，已啟動 BLE 廣播");
+                MessageBox.Show(
+                    this,
+                    "Windows 目前沒有已配對的手機藍牙紀錄。\n\n" +
+                    "若先前曾配對過且現在持續配對失敗（<0.5 秒被拒或卡在 MTU=23），請務必在 iPhone「設定 ➔ 藍牙」對此電腦點 ⓘ ➔「忘記此裝置設定」，接著右鍵點「📲 主動配對 iPhone BLE 通道」。\n\n" +
+                    "按下確定後將重置電腦藍牙並啟動 BLE 廣播。",
+                    "未偵測到 Windows 舊配對",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
                 await _mediaManager.ResetBluetoothRadioAsync();
+                MediaManager_StatusUpdated(this, "🔗 若曾配對過，請在 iPhone「設定 ➔ 藍牙」對此電腦點「忘記此裝置」後再主動配對");
                 return;
             }
 
@@ -290,17 +335,25 @@ namespace MediaController
 
         private async void BtnVolumeUp_Click(object sender, RoutedEventArgs e)
         {
-            if (await _mediaManager.VolumeUpAsync())
-            {
-                UpdateVolumeSliderIndicator(5);
-            }
+            await AdjustVolumeStepAsync(increase: true);
         }
 
         private async void BtnVolumeDown_Click(object sender, RoutedEventArgs e)
         {
-            if (await _mediaManager.VolumeDownAsync())
+            await AdjustVolumeStepAsync(increase: false);
+        }
+
+        private async Task AdjustVolumeStepAsync(bool increase)
+        {
+            long volSeqBefore = _amsVolumeUpdateSeq;
+            bool ok = increase
+                ? await _mediaManager.VolumeUpAsync()
+                : await _mediaManager.VolumeDownAsync();
+
+            // 若等待期間 AMS 尚未推送最新音量通知，才先做本地 ±5 指示；避免重複累加。
+            if (ok && _amsVolumeUpdateSeq == volSeqBefore)
             {
-                UpdateVolumeSliderIndicator(-5);
+                UpdateVolumeSliderIndicator(increase ? 5 : -5);
             }
         }
 
@@ -327,27 +380,60 @@ namespace MediaController
 
             if (steps == 0)
             {
+                if (_pendingAmsVolume.HasValue)
+                {
+                    double pending = _pendingAmsVolume.Value;
+                    _pendingAmsVolume = null;
+                    SetVolumeSliderValue(pending);
+                    _lastSentVolumeSliderValue = VolumeSlider.Value;
+                }
                 return;
             }
 
             double previousValue = _lastSentVolumeSliderValue;
             _lastSentVolumeSliderValue = targetValue;
-            if (!await _mediaManager.AdjustPhoneVolumeAsync(steps))
+            _isSendingSliderVolume = true;
+            try
             {
-                _lastSentVolumeSliderValue = previousValue;
-                SetVolumeSliderValue(previousValue);
+                if (!await _mediaManager.AdjustPhoneVolumeAsync(steps))
+                {
+                    _pendingAmsVolume = null;
+                    _lastSentVolumeSliderValue = previousValue;
+                    SetVolumeSliderValue(previousValue);
+                }
+            }
+            finally
+            {
+                _isSendingSliderVolume = false;
+                if (!_volumeSliderTimer.IsEnabled && _pendingAmsVolume.HasValue)
+                {
+                    double pending = _pendingAmsVolume.Value;
+                    _pendingAmsVolume = null;
+                    SetVolumeSliderValue(pending);
+                    _lastSentVolumeSliderValue = VolumeSlider.Value;
+                }
             }
         }
 
         private void UpdateVolumeSliderIndicator(double change)
         {
             if (Dispatcher.HasShutdownStarted) return;
-            Dispatcher.BeginInvoke(() =>
+            Action apply = () =>
             {
+                if (_volumeSliderTimer.IsEnabled || _isSendingSliderVolume) return;
                 double newValue = Math.Clamp(VolumeSlider.Value + change, VolumeSlider.Minimum, VolumeSlider.Maximum);
                 SetVolumeSliderValue(newValue);
-                _lastSentVolumeSliderValue = newValue;
-            });
+                _lastSentVolumeSliderValue = VolumeSlider.Value;
+            };
+
+            if (Dispatcher.CheckAccess())
+            {
+                apply();
+            }
+            else
+            {
+                Dispatcher.BeginInvoke(apply);
+            }
         }
 
         private void SetVolumeSliderValue(double value)
@@ -360,35 +446,94 @@ namespace MediaController
         private void SyncVolumeSlider(double value)
         {
             double clampedValue = Math.Clamp(value, VolumeSlider.Minimum, VolumeSlider.Maximum);
-            SetVolumeSliderValue(clampedValue);
-            _lastSentVolumeSliderValue = clampedValue;
+            _amsVolumeUpdateSeq++;
             VolumeSlider.IsEnabled = true;
+
+            if (_volumeSliderTimer.IsEnabled || _isSendingSliderVolume)
+            {
+                _pendingAmsVolume = clampedValue;
+                return;
+            }
+
+            _pendingAmsVolume = null;
+            SetVolumeSliderValue(clampedValue);
+            _lastSentVolumeSliderValue = VolumeSlider.Value;
         }
 
         private void SyncPlaybackProgress(MediaInfoEventArgs mediaInfo)
         {
-            if (!string.Equals(_progressTrackTitle, mediaInfo.Title, StringComparison.Ordinal))
+            DateTime now = DateTime.UtcNow;
+            bool titleChanged = !string.Equals(_progressTrackTitle, mediaInfo.Title, StringComparison.Ordinal);
+            bool artistChanged = !string.IsNullOrEmpty(_progressTrackArtist) &&
+                                 !string.Equals(_progressTrackArtist, mediaInfo.Artist, StringComparison.Ordinal);
+            bool largeDurationShift = !titleChanged &&
+                                      mediaInfo.Duration.HasValue &&
+                                      _playbackDurationSeconds > 0 &&
+                                      Math.Abs(_playbackDurationSeconds - mediaInfo.Duration.Value) > 3.0;
+
+            if (titleChanged || artistChanged || largeDurationShift)
             {
                 _progressTrackTitle = mediaInfo.Title;
+                _progressTrackArtist = mediaInfo.Artist;
                 _playbackElapsedSeconds = 0;
                 _playbackDurationSeconds = 0;
-                _lastPlaybackSyncTime = DateTime.UtcNow;
+                _lastPlaybackSyncTime = now;
+                _lastPlaybackSampleTimestampUtc = DateTime.MinValue;
+                _playbackRate = 0;
+            }
+            else if (string.IsNullOrEmpty(_progressTrackArtist))
+            {
+                _progressTrackArtist = mediaInfo.Artist;
             }
 
             // AMS 常以 Artist → Duration → Title → Album 的順序送出新曲目資料。
             // Title 抵達時，事件內攜帶的 Duration 已是新曲目的值，必須在重設後套回。
             if (mediaInfo.Duration.HasValue)
             {
-                _playbackDurationSeconds = mediaInfo.Duration.Value;
-            }
-            if (mediaInfo.ElapsedTime.HasValue)
-            {
-                _playbackElapsedSeconds = mediaInfo.ElapsedTime.Value;
-                _lastPlaybackSyncTime = DateTime.UtcNow;
+                _playbackDurationSeconds = Math.Max(0, mediaInfo.Duration.Value);
             }
 
-            _playbackRate = mediaInfo.IsPlaying ? mediaInfo.PlaybackRate : 0;
+            double newRate = mediaInfo.IsPlaying ? Math.Max(0, mediaInfo.PlaybackRate) : 0;
+
+            if (mediaInfo.ElapsedTime.HasValue)
+            {
+                DateTime sampleUtc = mediaInfo.ElapsedTimeTimestampUtc ?? now;
+                if (sampleUtc >= _lastPlaybackSampleTimestampUtc)
+                {
+                    double sampleAgeSeconds = newRate > 0
+                        ? Math.Max(0, (now - sampleUtc).TotalSeconds) * newRate
+                        : 0;
+                    _playbackElapsedSeconds = Math.Max(0, mediaInfo.ElapsedTime.Value + sampleAgeSeconds);
+                    _lastPlaybackSyncTime = now;
+                    _lastPlaybackSampleTimestampUtc = sampleUtc;
+                }
+                else
+                {
+                    FoldPlaybackProgress(now);
+                }
+            }
+            else
+            {
+                // 音量、曲目中繼資料或無 ElapsedTime 的更新：先將前段速率進度折算進來再切換速率。
+                FoldPlaybackProgress(now);
+            }
+
+            _playbackRate = newRate;
             UpdatePlaybackProgress();
+        }
+
+        private void FoldPlaybackProgress(DateTime now)
+        {
+            if (_playbackRate > 0)
+            {
+                double delta = Math.Max(0, (now - _lastPlaybackSyncTime).TotalSeconds) * _playbackRate;
+                _playbackElapsedSeconds += delta;
+                if (_playbackDurationSeconds > 0)
+                {
+                    _playbackElapsedSeconds = Math.Min(_playbackElapsedSeconds, _playbackDurationSeconds);
+                }
+            }
+            _lastPlaybackSyncTime = now;
         }
 
         private void PlaybackProgressTimer_Tick(object? sender, EventArgs e)
@@ -401,16 +546,18 @@ namespace MediaController
             double elapsed = _playbackElapsedSeconds;
             if (_playbackRate > 0)
             {
-                elapsed += (DateTime.UtcNow - _lastPlaybackSyncTime).TotalSeconds * _playbackRate;
+                elapsed += Math.Max(0, (DateTime.UtcNow - _lastPlaybackSyncTime).TotalSeconds) * _playbackRate;
             }
 
-            elapsed = Math.Clamp(elapsed, 0, Math.Max(0, _playbackDurationSeconds));
+            double displayElapsed = _playbackDurationSeconds > 0
+                ? Math.Clamp(elapsed, 0, _playbackDurationSeconds)
+                : Math.Max(0, elapsed);
             PlaybackProgress.Maximum = Math.Max(1, _playbackDurationSeconds);
-            PlaybackProgress.Value = elapsed;
+            PlaybackProgress.Value = _playbackDurationSeconds > 0 ? displayElapsed : 0;
             string durationText = _playbackDurationSeconds > 0
                 ? FormatPlaybackTime(_playbackDurationSeconds)
                 : "--:--";
-            TxtElapsedTime.Text = FormatPlaybackTime(elapsed);
+            TxtElapsedTime.Text = FormatPlaybackTime(displayElapsed);
             TxtDuration.Text = durationText;
         }
 

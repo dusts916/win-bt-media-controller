@@ -18,7 +18,10 @@ namespace MediaController
         public double? Volume { get; set; }
         public double? Duration { get; set; }
         public double? ElapsedTime { get; set; }
+        public DateTime? ElapsedTimeTimestampUtc { get; set; }
         public double PlaybackRate { get; set; }
+        public long Sequence { get; set; }
+        public bool IsArtworkOnly { get; set; }
         public string SourceApp { get; set; } = "";
     }
 
@@ -46,6 +49,8 @@ namespace MediaController
         private int _artworkRequestVersion;
         private int _bleRetryCounter;
         private int _batteryPollCounter;
+        private int _periodicPlaybackRefreshCounter;
+        private long _latestBleSequence;
 
         public event EventHandler<MediaInfoEventArgs>? MediaInfoUpdated;
         public event EventHandler<bool>? PlaybackStateUpdated;
@@ -61,6 +66,7 @@ namespace MediaController
             _btManager.OnStatusMessage += (s, msg) => StatusUpdated?.Invoke(this, msg);
             _btManager.OnMediaUpdated += BtManager_OnMediaUpdated;
             _btManager.OnBatteryUpdated += (s, level) => BatteryLevelUpdated?.Invoke(this, level);
+            _btManager.OnAmsConnectionChanged += BtManager_OnAmsConnectionChanged;
 
             // 啟動已配對裝置掃描與連線 (在背景執行不阻塞 UI)
             _ = _btManager.ScanAndConnectPairedDevicesAsync();
@@ -95,6 +101,7 @@ namespace MediaController
                 if (!_btManager.IsAmsConnected)
                 {
                     _batteryPollCounter = 0;
+                    _periodicPlaybackRefreshCounter = 0;
                     _bleRetryCounter++;
                     // 每 6 秒 (3 次計時) 自動嘗試掃描與連線一次 BLE
                     if (_bleRetryCounter % 3 == 0)
@@ -111,9 +118,34 @@ namespace MediaController
                         _batteryPollCounter = 0;
                         _ = _btManager.RefreshBatteryAsync();
                     }
+
+                    if (_btManager.IsPlaying)
+                    {
+                        _periodicPlaybackRefreshCounter++;
+                        // 每 10 秒 (5 次計時) 主動抓取一次 PlaybackInfo，修正長段無通知或快進/快退造成的進度漂移
+                        if (_periodicPlaybackRefreshCounter >= 5)
+                        {
+                            _periodicPlaybackRefreshCounter = 0;
+                            _ = _btManager.RefreshPlaybackInfoAsync("PeriodicPlaying");
+                        }
+                    }
+                    else
+                    {
+                        _periodicPlaybackRefreshCounter = 0;
+                    }
                 }
             };
             _pollTimer.Start();
+        }
+
+        private void BtManager_OnAmsConnectionChanged(object? sender, bool isConnected)
+        {
+            _periodicPlaybackRefreshCounter = 0;
+            if (!isConnected)
+            {
+                // AMS 斷線時通知 UI 凍結本地播放進度推算，避免斷線後進度條繼續跳秒。
+                PlaybackStateUpdated?.Invoke(this, false);
+            }
         }
 
         private async void BtManager_OnMediaUpdated(object? sender, BleMediaInfoEventArgs e)
@@ -126,6 +158,15 @@ namespace MediaController
 
                 lock (_artworkLock)
                 {
+                    if (e.Sequence > 0 && e.Sequence < _latestBleSequence)
+                    {
+                        return;
+                    }
+                    if (e.Sequence > 0)
+                    {
+                        _latestBleSequence = e.Sequence;
+                    }
+
                     _latestBleMediaInfo = e;
                     string trackKey = $"{e.Title}\n{e.Artist}";
                     trackChanged = !string.Equals(_artworkTrackKey, trackKey, StringComparison.Ordinal);
@@ -142,22 +183,26 @@ namespace MediaController
                 }
 
                 // 播放時間與音量先立即送到 UI；不能被網路封面查詢阻塞。
-                PublishBleMediaInfo(e, initialArtwork);
+                PublishBleMediaInfo(e, initialArtwork, isArtworkOnly: false);
 
                 if (!trackChanged) return;
 
                 var artwork = await _artworkService.FetchArtworkAsync(e.Title, e.Artist);
+                if (!_btManager.IsAmsConnected) return;
+
                 BleMediaInfoEventArgs? latestInfo;
                 lock (_artworkLock)
                 {
                     if (requestVersion != _artworkRequestVersion) return;
+                    if (artwork == null) return;
                     _currentBleArtwork = artwork;
                     latestInfo = _latestBleMediaInfo;
                 }
 
                 if (latestInfo != null)
                 {
-                    PublishBleMediaInfo(latestInfo, artwork);
+                    // 封面非同步下載完成時僅更新封面，絕不重送舊 ElapsedTime 造成進度條倒退。
+                    PublishBleMediaInfo(latestInfo, artwork, isArtworkOnly: true);
                 }
             }
             catch (Exception ex)
@@ -166,7 +211,7 @@ namespace MediaController
             }
         }
 
-        private void PublishBleMediaInfo(BleMediaInfoEventArgs e, BitmapImage? artwork)
+        private void PublishBleMediaInfo(BleMediaInfoEventArgs e, BitmapImage? artwork, bool isArtworkOnly)
         {
             MediaInfoUpdated?.Invoke(this, new MediaInfoEventArgs
             {
@@ -177,12 +222,17 @@ namespace MediaController
                 IsPlaying = e.IsPlaying,
                 Volume = e.Volume,
                 Duration = e.Duration,
-                ElapsedTime = e.ElapsedTime,
+                ElapsedTime = isArtworkOnly ? null : e.ElapsedTime,
+                ElapsedTimeTimestampUtc = isArtworkOnly ? null : e.ElapsedTimeTimestampUtc,
                 PlaybackRate = e.PlaybackRate,
+                Sequence = e.Sequence,
+                IsArtworkOnly = isArtworkOnly,
                 SourceApp = _btManager.ConnectedDeviceName
             });
-            PlaybackStateUpdated?.Invoke(this, e.IsPlaying);
         }
+
+        public Task<bool> RefreshPlaybackInfoAsync(string reason = "Manual") =>
+            _btManager.RefreshPlaybackInfoAsync(reason);
 
         public async void RefreshAllAsync()
         {
@@ -290,6 +340,8 @@ namespace MediaController
             try
             {
                 var props = await session.TryGetMediaPropertiesAsync();
+                if (_btManager.IsAmsConnected) return;
+
                 var playbackInfo = session.GetPlaybackInfo();
                 bool isPlaying = playbackInfo?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
 
@@ -299,6 +351,7 @@ namespace MediaController
                 string appId = session.SourceAppUserModelId ?? "";
 
                 var artwork = await _artworkService.FetchArtworkAsync(title, artist);
+                if (_btManager.IsAmsConnected) return;
 
                 MediaInfoUpdated?.Invoke(this, new MediaInfoEventArgs
                 {
@@ -307,10 +360,10 @@ namespace MediaController
                     Album = album,
                     Thumbnail = artwork,
                     IsPlaying = isPlaying,
+                    PlaybackRate = isPlaying ? 1.0 : 0.0,
                     SourceApp = appId
                 });
 
-                PlaybackStateUpdated?.Invoke(this, isPlaying);
                 StatusUpdated?.Invoke(this, $"已鎖定: {appId}");
             }
             catch { }
