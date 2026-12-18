@@ -15,6 +15,11 @@ namespace MediaController
             Timeout = TimeSpan.FromSeconds(5)
         };
 
+        static ArtworkService()
+        {
+            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("BTMediaController/1.0");
+        }
+
         private readonly ConcurrentDictionary<string, BitmapImage> _cache = new();
 
         public async Task<BitmapImage?> FetchArtworkAsync(string title, string artist)
@@ -22,7 +27,9 @@ namespace MediaController
             if (string.IsNullOrWhiteSpace(title) || title == "未知曲目")
                 return null;
 
-            string queryKey = $"{artist} - {title}".Trim(' ', '-');
+            string cleanArtist = (string.IsNullOrWhiteSpace(artist) || artist == "未知歌手") ? "" : artist.Trim();
+            string cleanTitle = title.Trim();
+            string queryKey = $"{cleanArtist} - {cleanTitle}".Trim(' ', '-');
             if (_cache.TryGetValue(queryKey, out var cachedImage))
             {
                 return cachedImage;
@@ -30,7 +37,7 @@ namespace MediaController
 
             try
             {
-                string searchTerm = Uri.EscapeDataString($"{artist} {title}".Trim());
+                string searchTerm = Uri.EscapeDataString($"{cleanArtist} {cleanTitle}".Trim());
                 string url = $"https://itunes.apple.com/search?term={searchTerm}&entity=song&limit=1";
 
                 var response = await _httpClient.GetStringAsync(url);

@@ -203,23 +203,34 @@ namespace MediaController
             });
         }
 
-        private void MediaManager_BatteryLevelUpdated(object? sender, int? batteryLevel)
+        private void MediaManager_BatteryLevelUpdated(object? sender, BleBatteryInfoEventArgs? batteryInfo)
         {
             if (Dispatcher.HasShutdownStarted) return;
             Dispatcher.BeginInvoke(() =>
             {
-                if (!batteryLevel.HasValue)
+                if (batteryInfo == null || !batteryInfo.Level.HasValue)
                 {
                     TxtBattery.Text = "🔋 --%";
                     TxtBattery.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#6C7086"));
+                    BatteryBadge.BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#313244"));
                     BatteryBadge.ToolTip = "手機即時電量（尚未連線或裝置未提供電量服務）";
                     return;
                 }
 
-                int pct = Math.Clamp(batteryLevel.Value, 0, 100);
+                int pct = Math.Clamp(batteryInfo.Level.Value, 0, 100);
+                if (batteryInfo.IsCharging)
+                {
+                    TxtBattery.Text = $"🔋⚡ {pct}%";
+                    TxtBattery.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#A6E3A1"));
+                    BatteryBadge.BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#456B55"));
+                    BatteryBadge.ToolTip = $"iPhone 即時電量：{pct}%（充電中 ⚡）";
+                    return;
+                }
+
                 TxtBattery.Text = $"🔋 {pct}%";
                 string colorHex = pct <= 20 ? "#F38BA8" : (pct <= 50 ? "#F9E2AF" : "#A6E3A1");
                 TxtBattery.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colorHex));
+                BatteryBadge.BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#313244"));
                 BatteryBadge.ToolTip = $"iPhone 即時電量：{pct}%";
             });
         }
@@ -466,12 +477,20 @@ namespace MediaController
             bool titleChanged = !string.Equals(_progressTrackTitle, mediaInfo.Title, StringComparison.Ordinal);
             bool artistChanged = !string.IsNullOrEmpty(_progressTrackArtist) &&
                                  !string.Equals(_progressTrackArtist, mediaInfo.Artist, StringComparison.Ordinal);
+            bool isPlaceholderTitle = string.IsNullOrEmpty(_progressTrackTitle) ||
+                                      string.Equals(_progressTrackTitle, "未知曲目", StringComparison.Ordinal);
+            bool isPlaceholderArtist = string.IsNullOrEmpty(_progressTrackArtist) ||
+                                       string.Equals(_progressTrackArtist, "未知歌手", StringComparison.Ordinal);
             bool largeDurationShift = !titleChanged &&
                                       mediaInfo.Duration.HasValue &&
                                       _playbackDurationSeconds > 0 &&
                                       Math.Abs(_playbackDurationSeconds - mediaInfo.Duration.Value) > 3.0;
 
-            if (titleChanged || artistChanged || largeDurationShift)
+            bool isRealTrackChange = (titleChanged && !isPlaceholderTitle) ||
+                                     (!titleChanged && artistChanged && !isPlaceholderArtist) ||
+                                     largeDurationShift;
+
+            if (isRealTrackChange)
             {
                 _progressTrackTitle = mediaInfo.Title;
                 _progressTrackArtist = mediaInfo.Artist;
@@ -481,8 +500,10 @@ namespace MediaController
                 _lastPlaybackSampleTimestampUtc = DateTime.MinValue;
                 _playbackRate = 0;
             }
-            else if (string.IsNullOrEmpty(_progressTrackArtist))
+            else if (titleChanged || artistChanged || string.IsNullOrEmpty(_progressTrackArtist))
             {
+                // 初次連線從佔位字串（「未知曲目」/「未知歌手」）補齊真實曲目時，保留既有的播放秒數。
+                _progressTrackTitle = mediaInfo.Title;
                 _progressTrackArtist = mediaInfo.Artist;
             }
 

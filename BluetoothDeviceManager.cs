@@ -32,6 +32,12 @@ namespace MediaController
         public long Sequence { get; set; }
     }
 
+    public sealed class BleBatteryInfoEventArgs : EventArgs
+    {
+        public int? Level { get; init; }
+        public bool IsCharging { get; init; }
+    }
+
     public class BluetoothDeviceManager : IDisposable
     {
         // Apple Media Service (AMS) 官方規範 128-bit UUIDs
@@ -44,6 +50,10 @@ namespace MediaController
         // 標準 Bluetooth SIG Battery Service (BAS) UUIDs (iOS 原生提供)
         public static readonly Guid BatteryServiceUuid = new("0000180F-0000-1000-8000-00805F9B34FB");
         public static readonly Guid BatteryLevelCharUuid = new("00002A19-0000-1000-8000-00805F9B34FB");
+        public static readonly Guid BatteryPowerStateCharUuid = new("00002A1A-0000-1000-8000-00805F9B34FB");
+        public static readonly Guid BatteryLevelStateCharUuid = new("00002A1B-0000-1000-8000-00805F9B34FB");
+        // 標準 Bluetooth SIG HID Service UUID (用來排除藍牙滑鼠/鍵盤/控制器)
+        public static readonly Guid HidServiceUuid = new("00001812-0000-1000-8000-00805F9B34FB");
 
         private readonly Dictionary<string, BluetoothLEDevice> _trackedDevices = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _deviceFailCounts = new(StringComparer.Ordinal);
@@ -51,6 +61,7 @@ namespace MediaController
         private readonly Dictionary<string, DateTime> _deviceBackoffUntil = new(StringComparer.Ordinal);
         private readonly Dictionary<string, DateTime> _lastConnectAttempt = new(StringComparer.Ordinal);
         private readonly HashSet<string> _knownAmsDeviceIds = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _knownHidDeviceIds = new(StringComparer.Ordinal);
         private readonly HashSet<string> _everAttemptedWake = new(StringComparer.Ordinal);
         private readonly HashSet<ulong> _activePairingAddresses = new();
         private readonly HashSet<(byte EntityId, byte AttrId)> _pendingTruncatedAttrs = new();
@@ -63,7 +74,14 @@ namespace MediaController
         private GattSession? _gattSession;
         private GattDeviceService? _batteryService;
         private GattCharacteristic? _batteryChar;
+        private GattCharacteristic? _batteryPowerStateChar;
+        private GattCharacteristic? _batteryLevelStateChar;
         private int? _batteryLevel;
+        private bool _hasExplicitChargingState;
+        private bool _explicitIsCharging;
+        private bool _usbChargingDetected;
+        private bool _inferredBleCharging;
+        private DateTime _lastBatteryRiseUtc;
 
         private string _title = "";
         private string _artist = "";
@@ -72,6 +90,7 @@ namespace MediaController
         private double? _volume;
         private double? _duration;
         private double _playbackRate;
+        private bool _hasPlaybackInfoSinceConnect;
         private long _playbackStateSeq;
         private long _mediaEventSeq;
         private int _playbackRefreshQueued;
@@ -96,7 +115,7 @@ namespace MediaController
         private bool _radioResetOrUnpairInProgress;
         private bool _radioResetCompletedSinceLastSuccess;
         private int _postResetStuckAtBaseMtuCount;
-        private string _lastKnownTargetPhoneName = "";
+        private string? _lastKnownTargetPhoneName;
         private string? _activeStickyWarning;
         private bool _disposed;
 
@@ -124,7 +143,7 @@ namespace MediaController
 
         public event EventHandler<BleMediaInfoEventArgs>? OnMediaUpdated;
         public event EventHandler<string>? OnStatusMessage;
-        public event EventHandler<int?>? OnBatteryUpdated;
+        public event EventHandler<BleBatteryInfoEventArgs>? OnBatteryUpdated;
         public event EventHandler<bool>? OnAmsConnectionChanged;
 
         public int? BatteryLevel
@@ -136,6 +155,30 @@ namespace MediaController
                     return _batteryLevel;
                 }
             }
+        }
+
+        public bool IsBatteryCharging
+        {
+            get
+            {
+                lock (_stateLock)
+                {
+                    return GetEffectiveBatteryChargingLocked();
+                }
+            }
+        }
+
+        // Called only while holding _stateLock.
+        private bool GetEffectiveBatteryChargingLocked() =>
+            _hasExplicitChargingState ? _explicitIsCharging : (_usbChargingDetected || _inferredBleCharging);
+
+        private void RaiseBatteryUpdated(int? level, bool isCharging)
+        {
+            OnBatteryUpdated?.Invoke(this, new BleBatteryInfoEventArgs
+            {
+                Level = level,
+                IsCharging = isCharging
+            });
         }
 
         public bool IsAmsConnected
@@ -246,6 +289,11 @@ namespace MediaController
             }
         }
 
+        private static bool IsDeviceInfoPaired(DeviceInformation info, HashSet<string>? knownPairedIds = null) =>
+            (knownPairedIds != null && knownPairedIds.Contains(info.Id)) ||
+            (info.Properties.TryGetValue("System.Devices.Aep.IsPaired", out var raw) && raw is bool isP && isP) ||
+            info.Pairing?.IsPaired == true;
+
         private static async Task<bool> IsDevicePairedLiveAsync(BluetoothLEDevice bleDev)
         {
             try
@@ -262,8 +310,11 @@ namespace MediaController
 
             try
             {
-                var freshInfo = await DeviceInformation.CreateFromIdAsync(bleDev.DeviceId);
-                return freshInfo?.Pairing?.IsPaired == true;
+                var freshInfo = await DeviceInformation.CreateFromIdAsync(
+                    bleDev.DeviceId,
+                    new[] { "System.Devices.Aep.IsPaired" });
+                if (freshInfo == null) return false;
+                return IsDeviceInfoPaired(freshInfo);
             }
             catch
             {
@@ -312,6 +363,7 @@ namespace MediaController
             {
                 bool pingHealthy = false;
                 bool resetDueToFailure = false;
+                CancellationToken pingLifetimeToken = CancellationToken.None;
 
                 await _gattIoGate.WaitAsync(opToken);
                 try
@@ -323,6 +375,7 @@ namespace MediaController
                         updateChar = _entityUpdateChar;
                         lifetimeToken = _connectionLifetime.Token;
                     }
+                    pingLifetimeToken = lifetimeToken;
 
                     if (updateChar != null && !lifetimeToken.IsCancellationRequested)
                     {
@@ -376,6 +429,7 @@ namespace MediaController
                 {
                     Logger.Log("[DeviceManager] 現有 AMS 連線健康，已重新刷新屬性訂閱");
                     OnStatusMessage?.Invoke(this, $"AMS 已連線: {ConnectedDeviceName}");
+                    _ = HydrateInitialAmsAttributesAsync(pingLifetimeToken);
                     _ = RefreshPlaybackInfoAsync("ForceRefresh");
                     _ = RefreshBatteryAsync();
                     return;
@@ -391,7 +445,7 @@ namespace MediaController
                     }
                     if (wasConnected)
                     {
-                        OnBatteryUpdated?.Invoke(this, null);
+                        RaiseBatteryUpdated(null, false);
                         OnAmsConnectionChanged?.Invoke(this, false);
                     }
                 }
@@ -406,7 +460,7 @@ namespace MediaController
                 }
                 if (wasConnected)
                 {
-                    OnBatteryUpdated?.Invoke(this, null);
+                    RaiseBatteryUpdated(null, false);
                     OnAmsConnectionChanged?.Invoke(this, false);
                 }
             }
@@ -469,6 +523,7 @@ namespace MediaController
             List<BluetoothLEDevice> candidates = new();
             HashSet<Guid> pairedBleContainerIds = new();
             int discoveredCount = 0;
+            int pairedCount = 0;
             int backedOffCount = 0;
             bool abortedEarly = false;
 
@@ -491,7 +546,8 @@ namespace MediaController
                 {
                     "System.Devices.Aep.ContainerId",
                     "System.Devices.Aep.IsConnected",
-                    "System.Devices.Aep.Bluetooth.Le.IsConnectable"
+                    "System.Devices.Aep.Bluetooth.Le.IsConnectable",
+                    "System.Devices.Aep.IsPaired"
                 };
                 var pairedDevices = await DeviceInformation.FindAllAsync(
                     BluetoothLEDevice.GetDeviceSelectorFromPairingState(true),
@@ -499,6 +555,9 @@ namespace MediaController
                 var connectedDevices = await DeviceInformation.FindAllAsync(
                     BluetoothLEDevice.GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus.Connected),
                     aepProps);
+
+                var pairedIds = new HashSet<string>(pairedDevices.Select(d => d.Id), StringComparer.Ordinal);
+                pairedCount = pairedDevices.Count;
 
                 var mergedMap = new Dictionary<string, DeviceInformation>(StringComparer.Ordinal);
                 foreach (var info in pairedDevices)
@@ -513,7 +572,7 @@ namespace MediaController
                 int connectedPairedCount = 0;
                 foreach (var info in connectedDevices)
                 {
-                    if (info.Pairing?.IsPaired != true)
+                    if (!IsDeviceInfoPaired(info, pairedIds))
                     {
                         continue;
                     }
@@ -527,10 +586,11 @@ namespace MediaController
                 discoveredCount = discoveredDevices.Count;
                 Logger.Log($"[BLE] 找到 {pairedDevices.Count} 個已配對 BLE 裝置，目前連線中 {connectedPairedCount} 個 (含未配對共 {connectedDevices.Count} 個)");
 
-                // 查詢系統目前已知的 AMS GATT 服務介面，優先嘗試曾提供過 AMS 的裝置容器
+                // 查詢系統目前已知的 AMS / HID GATT 服務介面，優先嘗試曾提供過 AMS 的裝置容器並排除 HID 周邊
                 var amsContainerIds = await GetCachedAmsContainerIdsAsync();
+                var hidContainerIds = await GetCachedHidContainerIdsAsync();
 
-                (candidates, backedOffCount) = await SyncTrackedDevicesAsync(discoveredDevices, amsContainerIds, force);
+                (candidates, backedOffCount) = await SyncTrackedDevicesAsync(discoveredDevices, pairedIds, amsContainerIds, hidContainerIds, force);
             }
             catch (OperationCanceledException)
             {
@@ -564,13 +624,13 @@ namespace MediaController
 
                 if (candidates.Count > 0)
                 {
-                    // 排序：1. 已知有 AMS 快取  2. 目前 ConnectionStatus == Connected  3. 其他裝置
+                    // 排序：1. 目前 ConnectionStatus == Connected 優先  2. 已知有 AMS 快取  3. 其他裝置
                     List<BluetoothLEDevice> ordered;
                     try
                     {
                         ordered = candidates
-                            .OrderByDescending(d => IsKnownAmsDevice(d.DeviceId))
-                            .ThenByDescending(d => SafeGetConnectionStatus(d) == BluetoothConnectionStatus.Connected)
+                            .OrderByDescending(d => SafeGetConnectionStatus(d) == BluetoothConnectionStatus.Connected)
+                            .ThenByDescending(d => IsKnownAmsDevice(d.DeviceId))
                             .ToList();
                     }
                     catch
@@ -603,8 +663,15 @@ namespace MediaController
                             continue;
                         }
 
+                        string bleName = "";
+                        try { bleName = bleDev.Name ?? ""; } catch (ObjectDisposedException) { continue; }
+                        if (IsKnownHidDevice(bleDev.DeviceId) || IsExcludedAppleDeviceName(bleName))
+                        {
+                            continue;
+                        }
+
                         bool allowWake = (force && !poisoned) ||
-                                         (IsKnownAmsDevice(bleDev.DeviceId) && ConsumeInitialWakeQuota(bleDev.DeviceId));
+                                         ConsumeInitialWakeQuota(bleDev.DeviceId);
                         var outcome = await SetupAmsGattAsync(bleDev, expectedToken: null, forceUncachedOnRetry: true,
                             allowWake: allowWake, respectBackoff: !force);
                         if (outcome == SetupOutcome.Connected)
@@ -760,7 +827,9 @@ namespace MediaController
         private static bool IsLikelyPhoneName(string? name) =>
             !string.IsNullOrWhiteSpace(name) &&
             (name.Contains("iPhone", StringComparison.OrdinalIgnoreCase) ||
-             name.Contains("iOS", StringComparison.OrdinalIgnoreCase));
+             name.Contains("iPad", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("iOS", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("iPadOS", StringComparison.OrdinalIgnoreCase));
 
         private static async Task<T> WithTimeoutAsync<T>(IAsyncOperation<T> operation, double timeoutSeconds)
         {
@@ -880,19 +949,26 @@ namespace MediaController
 
         private static bool IsExcludedAppleDeviceName(string? name) =>
             !string.IsNullOrWhiteSpace(name) &&
-            (name.Contains("iPad", StringComparison.OrdinalIgnoreCase) ||
-             name.Contains("MacBook", StringComparison.OrdinalIgnoreCase) ||
+            (name.Contains("MacBook", StringComparison.OrdinalIgnoreCase) ||
              name.Contains("iMac", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("Mac mini", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("Mac Studio", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("Mac Pro", StringComparison.OrdinalIgnoreCase) ||
              name.Contains("Watch", StringComparison.OrdinalIgnoreCase) ||
              name.Contains("AirPods", StringComparison.OrdinalIgnoreCase) ||
              name.Contains("Apple TV", StringComparison.OrdinalIgnoreCase) ||
              name.Contains("HomePod", StringComparison.OrdinalIgnoreCase) ||
-             name.Contains("Beats", StringComparison.OrdinalIgnoreCase));
+             name.Contains("Beats", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("Magic Mouse", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("Magic Keyboard", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("Magic Trackpad", StringComparison.OrdinalIgnoreCase));
 
         private static bool IsGenericOrEmptyPhoneName(string? name) =>
             string.IsNullOrWhiteSpace(name) ||
             string.Equals(name, "iPhone", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "iPad", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(name, "iOS", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "iPadOS", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("Bluetooth ", StringComparison.OrdinalIgnoreCase);
 
         private static bool IsDistinctSpecificDeviceName(string? name, string? targetPhoneName) =>
@@ -1182,6 +1258,8 @@ namespace MediaController
                     .OrderByDescending(c => !string.IsNullOrWhiteSpace(targetPhoneName) &&
                                             string.Equals(c.LocalName, targetPhoneName, StringComparison.OrdinalIgnoreCase))
                     .ThenByDescending(c => c.AdvertisesAms)
+                    .ThenByDescending(c => !string.IsNullOrWhiteSpace(c.LocalName) &&
+                                            c.LocalName.Contains("iPhone", StringComparison.OrdinalIgnoreCase))
                     .ThenByDescending(c => IsLikelyPhoneName(c.LocalName))
                     .ThenByDescending(c => c.HasAppleNearbyInfo)
                     .ThenByDescending(c => c.MaxRssi)
@@ -1196,10 +1274,10 @@ namespace MediaController
 
                 bool sawRejectedOrAssoc = false;
                 bool sawFastBondReject = false;
-                bool sawExactNameFastBondReject = false;
+                bool sawExactNameCandidate = false;
                 DevicePairingResultStatus strongFailStatus = DevicePairingResultStatus.Failed;
                 bool hasExactFailStatus = false;
-                var deferredGeneric = new List<BleAdvCandidate>();
+                var deferredFallback = new List<(BleAdvCandidate Cand, bool IsGenericIos, short Rssi)>();
 
                 async Task<bool> ProcessCandidateAsync(BleAdvCandidate cand, bool allowGenericFallback)
                 {
@@ -1231,22 +1309,21 @@ namespace MediaController
                         string resolvedName = bleDev.Name ?? "";
                         bool exactName = !string.IsNullOrWhiteSpace(targetPhoneName) &&
                                          string.Equals(resolvedName, targetPhoneName, StringComparison.OrdinalIgnoreCase);
+                        if (exactName)
+                        {
+                            sawExactNameCandidate = true;
+                        }
 
                         if (!exactName && IsExcludedAppleDeviceName(resolvedName))
                         {
-                            Logger.Log($"[BLEPair] 略過非 iPhone 裝置 '{resolvedName}' ({cand.Address:X12})");
-                            return false;
-                        }
-
-                        if (hasSpecificTargetName && !exactName && IsDistinctSpecificDeviceName(resolvedName, targetPhoneName))
-                        {
-                            Logger.Log($"[BLEPair] 略過名稱不符裝置 '{resolvedName}' ({cand.Address:X12}, 目標='{targetPhoneName}')");
+                            Logger.Log($"[BLEPair] 略過非 iOS/iPadOS 裝置 '{resolvedName}' ({cand.Address:X12})");
                             return false;
                         }
 
                         if (hasSpecificTargetName && !exactName && !allowGenericFallback)
                         {
-                            deferredGeneric.Add(cand);
+                            bool isGenericIos = IsGenericOrEmptyPhoneName(resolvedName) || IsLikelyPhoneName(resolvedName);
+                            deferredFallback.Add((cand, isGenericIos, cand.MaxRssi));
                             return false;
                         }
 
@@ -1320,7 +1397,6 @@ namespace MediaController
                         if (isFastReject)
                         {
                             sawFastBondReject = true;
-                            if (exactName) sawExactNameFastBondReject = true;
                         }
 
                         bool isStrongStatus =
@@ -1357,10 +1433,16 @@ namespace MediaController
                     }
                 }
 
-                if (!IsAmsConnected && !opToken.IsCancellationRequested && !sawExactNameFastBondReject && deferredGeneric.Count > 0)
+                if (!IsAmsConnected && !opToken.IsCancellationRequested && !sawExactNameCandidate && deferredFallback.Count > 0)
                 {
-                    Logger.Log($"[BLEPair] 未命中具名目標 '{targetPhoneName}'，改試 {deferredGeneric.Count} 個未具名 iPhone 候選...");
-                    foreach (var cand in deferredGeneric)
+                    var orderedFallback = deferredFallback
+                        .OrderByDescending(x => x.IsGenericIos)
+                        .ThenByDescending(x => x.Rssi)
+                        .Select(x => x.Cand)
+                        .ToList();
+
+                    Logger.Log($"[BLEPair] 未在附近找到具名目標 '{targetPhoneName}'，改試 {orderedFallback.Count} 個其他 iPhone/iPad 候選...");
+                    foreach (var cand in orderedFallback)
                     {
                         if (_disposed || IsAmsConnected || opToken.IsCancellationRequested) break;
                         if (await ProcessCandidateAsync(cand, allowGenericFallback: true))
@@ -1620,24 +1702,78 @@ namespace MediaController
             return result;
         }
 
+        private static async Task<HashSet<Guid>> GetCachedHidContainerIdsAsync()
+        {
+            var result = new HashSet<Guid>();
+            try
+            {
+                var services = await DeviceInformation.FindAllAsync(
+                    GattDeviceService.GetDeviceSelectorFromUuid(HidServiceUuid),
+                    new[] { "System.Devices.ContainerId" });
+                foreach (var svc in services)
+                {
+                    if (svc.Properties.TryGetValue("System.Devices.ContainerId", out var raw) && raw is Guid cid)
+                    {
+                        result.Add(cid);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[BLE] 查詢快取 HID 服務介面略過: {ex.Message}");
+            }
+            return result;
+        }
+
+        private bool IsKnownHidDevice(string deviceId)
+        {
+            lock (_stateLock)
+            {
+                return _knownHidDeviceIds.Contains(deviceId);
+            }
+        }
+
         private async Task<(List<BluetoothLEDevice> Candidates, int BackedOffCount)> SyncTrackedDevicesAsync(
             IReadOnlyList<DeviceInformation> pairedDevices,
+            HashSet<string> knownPairedIds,
             HashSet<Guid> amsContainerIds,
+            HashSet<Guid> hidContainerIds,
             bool force)
         {
             var currentIds = new HashSet<string>(StringComparer.Ordinal);
+            var skippedHidOrExcludedIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var info in pairedDevices)
             {
-                if (info.Pairing?.IsPaired != true) continue;
+                if (!IsDeviceInfoPaired(info, knownPairedIds)) continue;
                 currentIds.Add(info.Id);
+
+                bool hasAms = false;
+                bool isHidOnly = false;
                 if (info.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var raw) &&
-                    raw is Guid cid &&
-                    amsContainerIds.Contains(cid))
+                    raw is Guid cid)
                 {
-                    lock (_stateLock)
+                    hasAms = amsContainerIds.Contains(cid);
+                    isHidOnly = !hasAms && hidContainerIds.Contains(cid);
+                }
+
+                bool excludedByName = IsExcludedAppleDeviceName(info.Name);
+
+                lock (_stateLock)
+                {
+                    if (hasAms)
                     {
                         _knownAmsDeviceIds.Add(info.Id);
+                        _knownHidDeviceIds.Remove(info.Id);
                     }
+                    else if (isHidOnly)
+                    {
+                        _knownHidDeviceIds.Add(info.Id);
+                    }
+                }
+
+                if (isHidOnly || excludedByName)
+                {
+                    skippedHidOrExcludedIds.Add(info.Id);
                 }
             }
 
@@ -1673,7 +1809,7 @@ namespace MediaController
             }
             if (activeWasRemoved)
             {
-                OnBatteryUpdated?.Invoke(this, null);
+                RaiseBatteryUpdated(null, false);
                 OnAmsConnectionChanged?.Invoke(this, false);
             }
 
@@ -1682,7 +1818,7 @@ namespace MediaController
             int backedOffCount = 0;
             foreach (var info in pairedDevices)
             {
-                if (info.Pairing?.IsPaired != true)
+                if (!IsDeviceInfoPaired(info, knownPairedIds) || skippedHidOrExcludedIds.Contains(info.Id))
                 {
                     continue;
                 }
@@ -1714,7 +1850,7 @@ namespace MediaController
 
                     if (created == null) continue;
 
-                    if (created.DeviceInformation?.Pairing?.IsPaired == false)
+                    if (!(knownPairedIds.Contains(info.Id) || await IsDevicePairedLiveAsync(created)))
                     {
                         created.Dispose();
                         continue;
@@ -1736,7 +1872,9 @@ namespace MediaController
                             _trackedDevices[info.Id] = created;
                             created.ConnectionStatusChanged += BleDev_ConnectionStatusChanged;
                             dev = created;
-                            if (!string.IsNullOrWhiteSpace(created.Name) && !IsGenericOrEmptyPhoneName(created.Name))
+                            if (!string.IsNullOrWhiteSpace(created.Name) &&
+                                !IsGenericOrEmptyPhoneName(created.Name) &&
+                                !IsExcludedAppleDeviceName(created.Name))
                             {
                                 _lastKnownTargetPhoneName = created.Name;
                             }
@@ -1760,7 +1898,15 @@ namespace MediaController
                     }
                 }
 
-                if (dev != null) list.Add(dev);
+                if (dev != null)
+                {
+                    string devName = "";
+                    try { devName = dev.Name ?? ""; } catch (ObjectDisposedException) { continue; }
+                    if (!IsKnownHidDevice(dev.DeviceId) && !IsExcludedAppleDeviceName(devName))
+                    {
+                        list.Add(dev);
+                    }
+                }
             }
 
             return (list, backedOffCount);
@@ -1902,6 +2048,12 @@ namespace MediaController
             if (_batteryChar != null)
                 _batteryChar.ValueChanged -= BatteryChar_ValueChanged;
 
+            if (_batteryPowerStateChar != null)
+                _batteryPowerStateChar.ValueChanged -= BatteryStateChar_ValueChanged;
+
+            if (_batteryLevelStateChar != null)
+                _batteryLevelStateChar.ValueChanged -= BatteryStateChar_ValueChanged;
+
             if (_gattSession != null)
                 _gattSession.SessionStatusChanged -= GattSession_SessionStatusChanged;
 
@@ -1909,6 +2061,11 @@ namespace MediaController
             _entityUpdateChar = null;
             _entityAttributeChar = null;
             _batteryChar = null;
+            _batteryPowerStateChar = null;
+            _batteryLevelStateChar = null;
+            _hasExplicitChargingState = false;
+            _explicitIsCharging = false;
+            _hasPlaybackInfoSinceConnect = false;
             _batteryService?.Dispose();
             _batteryService = null;
             _amsService?.Dispose();
@@ -1928,6 +2085,9 @@ namespace MediaController
                 _duration = null;
                 _playbackRate = 0;
                 _batteryLevel = null;
+                _usbChargingDetected = false;
+                _inferredBleCharging = false;
+                _lastBatteryRiseUtc = DateTime.MinValue;
             }
         }
 
@@ -1950,7 +2110,7 @@ namespace MediaController
 
                     if (shouldNotify)
                     {
-                        OnBatteryUpdated?.Invoke(this, null);
+                        RaiseBatteryUpdated(null, false);
                         OnAmsConnectionChanged?.Invoke(this, false);
                         OnStatusMessage?.Invoke(this, "iPhone 藍芽工作階段已關閉，等候重連...");
                     }
@@ -1998,7 +2158,7 @@ namespace MediaController
 
                     if (wasFullyConnected)
                     {
-                        OnBatteryUpdated?.Invoke(this, null);
+                        RaiseBatteryUpdated(null, false);
                         OnAmsConnectionChanged?.Invoke(this, false);
                         OnStatusMessage?.Invoke(this, "iPhone 已中斷連線，等候重連...");
                     }
@@ -2485,6 +2645,7 @@ namespace MediaController
                         OnStatusMessage?.Invoke(this, $"AMS 已連線: {deviceName}");
                         OnAmsConnectionChanged?.Invoke(this, true);
                         _ = SetupBatteryServiceAsync(bleDev, activeLifetimeToken);
+                        _ = HydrateInitialAmsAttributesAsync(activeLifetimeToken);
                         if (pendingTruncated.Count > 0 && entityAttr != null)
                         {
                             _ = FlushPendingTruncatedAttributesAsync(pendingTruncated, activeLifetimeToken);
@@ -2751,6 +2912,7 @@ namespace MediaController
                             }
 
                             parsedValid = true;
+                            _hasPlaybackInfoSinceConnect = true;
                             shouldNotify = true;
                             logPlaying = _isPlaying;
                             logRate = _playbackRate;
@@ -2878,6 +3040,216 @@ namespace MediaController
             {
                 if (_disposed || token.IsCancellationRequested) return;
                 await FetchTruncatedEntityAttributeAsync(entityId, attrId, token);
+            }
+        }
+
+        private async Task HydrateInitialAmsAttributesAsync(CancellationToken token)
+        {
+            try
+            {
+                if (_disposed || token.IsCancellationRequested) return;
+                await Task.Delay(220, token);
+                if (_disposed || token.IsCancellationRequested) return;
+
+                bool entered = false;
+                try
+                {
+                    await _gattIoGate.WaitAsync(token);
+                    entered = true;
+
+                    GattCharacteristic? entityAttrChar;
+                    CancellationToken activeToken;
+                    List<(byte EntityId, byte AttrId)> needed = new();
+                    lock (_stateLock)
+                    {
+                        entityAttrChar = _entityAttributeChar;
+                        activeToken = _connectionLifetime.Token;
+                        if (_disposed ||
+                            token.IsCancellationRequested ||
+                            activeToken.IsCancellationRequested ||
+                            entityAttrChar == null ||
+                            _remoteCommandChar == null ||
+                            _entityUpdateChar == null)
+                        {
+                            return;
+                        }
+
+                        if (string.IsNullOrWhiteSpace(_artist)) needed.Add((2, 0));
+                        if (string.IsNullOrEmpty(_album)) needed.Add((2, 1));
+                        if (!_duration.HasValue) needed.Add((2, 3));
+                        if (string.IsNullOrWhiteSpace(_title)) needed.Add((2, 2));
+                        if (!_volume.HasValue) needed.Add((0, 2));
+                        if (!_hasPlaybackInfoSinceConnect) needed.Add((0, 1));
+                    }
+
+                    if (needed.Count == 0) return;
+
+                    Logger.Log($"[AMS Hydrate] 補齊初次連線缺少的屬性 ({needed.Count} 項)...");
+                    var hydratedResults = new List<(byte EntityId, byte AttrId, string Value, DateTime SampleUtc)>();
+
+                    foreach (var (entityId, attrId) in needed)
+                    {
+                        if (_disposed || token.IsCancellationRequested || activeToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+
+                        try
+                        {
+                            var writeRes = await GattStepAsync(
+                                $"補齊寫入 EntityAttribute (Entity={entityId}, Attr={attrId})",
+                                () => entityAttrChar.WriteValueAsync(
+                                    new byte[] { entityId, attrId }.AsBuffer(),
+                                    GattWriteOption.WriteWithResponse),
+                                activeToken,
+                                timeoutSeconds: 4.0);
+
+                            if (writeRes != GattCommunicationStatus.Success)
+                            {
+                                Logger.Log($"[AMS Hydrate] 寫入 ({entityId},{attrId}) 失敗: {writeRes}");
+                                continue;
+                            }
+
+                            var readRes = await GattStepAsync(
+                                $"補齊讀取 EntityAttribute (Entity={entityId}, Attr={attrId})",
+                                () => entityAttrChar.ReadValueAsync(BluetoothCacheMode.Uncached),
+                                activeToken,
+                                timeoutSeconds: 4.0);
+                            DateTime sampleUtc = DateTime.UtcNow;
+
+                            if (readRes.Status == GattCommunicationStatus.Success && readRes.Value != null)
+                            {
+                                string val = Encoding.UTF8.GetString(readRes.Value.ToArray());
+                                Logger.Log($"[AMS Hydrate] 取得 ({entityId},{attrId})='{val}'");
+                                hydratedResults.Add((entityId, attrId, val, sampleUtc));
+                            }
+                            else
+                            {
+                                Logger.Log($"[AMS Hydrate] 讀取 ({entityId},{attrId}) 失敗: {readRes.Status}");
+                            }
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested || activeToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        catch (ObjectDisposedException) when (token.IsCancellationRequested || activeToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Log($"[AMS Hydrate] 讀取 ({entityId},{attrId}) 略過: {ex.Message}");
+                        }
+                    }
+
+                    if (hydratedResults.Count == 0 || _disposed || token.IsCancellationRequested || activeToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    bool anyApplied = false;
+                    double? freshElapsed = null;
+                    DateTime? freshElapsedTs = null;
+
+                    lock (_stateLock)
+                    {
+                        if (_disposed || token.IsCancellationRequested || activeToken.IsCancellationRequested ||
+                            _remoteCommandChar == null || _entityUpdateChar == null)
+                        {
+                            return;
+                        }
+
+                        foreach (var (entityId, attrId, val, sampleUtc) in hydratedResults)
+                        {
+                            if (entityId == 2)
+                            {
+                                switch (attrId)
+                                {
+                                    case 0:
+                                        _artist = val;
+                                        anyApplied = true;
+                                        break;
+                                    case 1:
+                                        _album = val;
+                                        anyApplied = true;
+                                        break;
+                                    case 2:
+                                        _title = val;
+                                        anyApplied = true;
+                                        break;
+                                    case 3:
+                                        if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double duration))
+                                        {
+                                            _duration = Math.Max(0, duration);
+                                            anyApplied = true;
+                                        }
+                                        break;
+                                }
+                            }
+                            else if (entityId == 0 && attrId == 2)
+                            {
+                                if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double volume))
+                                {
+                                    _volume = Math.Clamp(volume, 0, 1);
+                                    anyApplied = true;
+                                }
+                            }
+                            else if (entityId == 0 && attrId == 1)
+                            {
+                                if (!string.IsNullOrEmpty(val))
+                                {
+                                    var parts = val.Split(',');
+                                    if (parts.Length > 0 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int st))
+                                    {
+                                        bool prevPlaying = _isPlaying;
+                                        _isPlaying = (st == 1);
+                                        if (prevPlaying != _isPlaying)
+                                        {
+                                            _playbackStateSeq++;
+                                        }
+                                        _hasPlaybackInfoSinceConnect = true;
+
+                                        if (parts.Length > 1 && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double rate))
+                                        {
+                                            _playbackRate = rate;
+                                        }
+                                        else
+                                        {
+                                            _playbackRate = _isPlaying ? 1.0 : 0.0;
+                                        }
+
+                                        if (parts.Length > 2 && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double elapsedTime))
+                                        {
+                                            freshElapsed = Math.Max(0, elapsedTime);
+                                            freshElapsedTs = sampleUtc;
+                                        }
+
+                                        anyApplied = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (anyApplied)
+                    {
+                        TriggerMediaUpdated(freshElapsed, freshElapsedTs);
+                    }
+                }
+                finally
+                {
+                    if (entered) _gattIoGate.Release();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[AMS Hydrate] 初次屬性補齊異常: {ex.Message}");
             }
         }
 
@@ -3548,7 +3920,7 @@ namespace MediaController
 
                 if (wasConnected)
                 {
-                    OnBatteryUpdated?.Invoke(this, null);
+                    RaiseBatteryUpdated(null, false);
                     OnAmsConnectionChanged?.Invoke(this, false);
                 }
 
@@ -3639,6 +4011,20 @@ namespace MediaController
                 BluetoothDevice.GetDeviceSelectorFromPairingState(true),
                 props);
             var amsContainerIds = await GetCachedAmsContainerIdsAsync();
+            var hidContainerIds = await GetCachedHidContainerIdsAsync();
+
+            bool IsHidOrExcludedBle(DeviceInformation d)
+            {
+                if (IsExcludedAppleDeviceName(d.Name) || IsKnownHidDevice(d.Id)) return true;
+                if (d.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var raw) &&
+                    raw is Guid cid &&
+                    hidContainerIds.Contains(cid) &&
+                    !amsContainerIds.Contains(cid))
+                {
+                    return true;
+                }
+                return false;
+            }
 
             DeviceInformation? chosen = null;
             string? activeId;
@@ -3653,10 +4039,11 @@ namespace MediaController
             }
 
             chosen ??= blePaired.FirstOrDefault(d =>
-                IsKnownAmsDevice(d.Id) ||
-                (d.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var raw) &&
-                 raw is Guid cid &&
-                 amsContainerIds.Contains(cid)));
+                !IsHidOrExcludedBle(d) &&
+                (IsKnownAmsDevice(d.Id) ||
+                 (d.Properties.TryGetValue("System.Devices.Aep.ContainerId", out var raw) &&
+                  raw is Guid cid &&
+                  amsContainerIds.Contains(cid))));
 
             if (chosen == null)
             {
@@ -3684,7 +4071,8 @@ namespace MediaController
                 }
             }
 
-            chosen ??= blePaired.FirstOrDefault(d => IsLikelyPhoneName(d.Name)) ?? blePaired.FirstOrDefault();
+            chosen ??= blePaired.FirstOrDefault(d => IsLikelyPhoneName(d.Name) && !IsHidOrExcludedBle(d))
+                    ?? blePaired.FirstOrDefault(d => !IsHidOrExcludedBle(d));
             if (chosen == null)
             {
                 return (null, "");
@@ -3719,10 +4107,7 @@ namespace MediaController
                     _autoRadioResetUsed = false;
                     _radioResetCompletedSinceLastSuccess = false;
                     _postResetStuckAtBaseMtuCount = 0;
-                    if (!string.IsNullOrWhiteSpace(targetName) && !IsGenericOrEmptyPhoneName(targetName))
-                    {
-                        _lastKnownTargetPhoneName = targetName;
-                    }
+                    _lastKnownTargetPhoneName = null;
                 }
                 CancelAndReplaceOperationCts();
 
@@ -3730,7 +4115,7 @@ namespace MediaController
                 {
                     OnAmsConnectionChanged?.Invoke(this, false);
                 }
-                OnBatteryUpdated?.Invoke(this, null);
+                RaiseBatteryUpdated(null, false);
 
                 await StopPeripheralAdvertisingAsync();
 
@@ -3820,10 +4205,74 @@ namespace MediaController
             }
         }
 
+        private static bool IsIphoneUsbDeviceId(string? id, string? name)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return false;
+            if (!id.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase)) return false;
+            if (!id.Contains("VID_05AC", StringComparison.OrdinalIgnoreCase)) return false;
+
+            bool hasIphonePid =
+                id.Contains("PID_12A8", StringComparison.OrdinalIgnoreCase) ||
+                id.Contains("PID_129", StringComparison.OrdinalIgnoreCase) ||
+                id.Contains("PID_12A", StringComparison.OrdinalIgnoreCase);
+            if (!hasIphonePid) return false;
+
+            if (!string.IsNullOrWhiteSpace(name) &&
+                (name.Contains("Keyboard", StringComparison.OrdinalIgnoreCase) ||
+                 name.Contains("Mouse", StringComparison.OrdinalIgnoreCase) ||
+                 name.Contains("Audio", StringComparison.OrdinalIgnoreCase) ||
+                 name.Contains("Headset", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static async Task<bool> IsIphoneUsbPluggedInAsync()
+        {
+            try
+            {
+                string[] props = { "System.Devices.DeviceInstanceId", "System.Devices.Present" };
+                var devices = await WithTimeoutAsync(
+                    DeviceInformation.FindAllAsync(
+                        "System.Devices.Present:=System.StructuredQueryType.Boolean#True",
+                        props,
+                        DeviceInformationKind.Device),
+                    timeoutSeconds: 2.5);
+
+                foreach (var dev in devices)
+                {
+                    if (!dev.IsEnabled) continue;
+                    bool isPresent = !dev.Properties.TryGetValue("System.Devices.Present", out var rawPresent) ||
+                                     (rawPresent is bool p && p);
+                    if (!isPresent) continue;
+
+                    string instanceId = dev.Properties.TryGetValue("System.Devices.DeviceInstanceId", out var rawInst) &&
+                                        rawInst is string inst
+                        ? inst
+                        : dev.Id;
+
+                    if (IsIphoneUsbDeviceId(instanceId, dev.Name) || IsIphoneUsbDeviceId(dev.Id, dev.Name))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Battery] 檢查 USB iPhone 狀態略過: {ex.Message}");
+            }
+
+            return false;
+        }
+
         private async Task SetupBatteryServiceAsync(BluetoothLEDevice bleDev, CancellationToken token)
         {
             GattDeviceService? service = null;
             GattCharacteristic? batteryChar = null;
+            GattCharacteristic? powerStateChar = null;
+            GattCharacteristic? levelStateChar = null;
 
             try
             {
@@ -3848,23 +4297,72 @@ namespace MediaController
                 }
 
                 var charsResult = await RunBatteryGattStepAsync(
-                    "查詢 BatteryLevel 特徵碼",
-                    () => service.GetCharacteristicsForUuidAsync(BatteryLevelCharUuid, BluetoothCacheMode.Uncached),
+                    "查詢 Battery 特徵碼",
+                    () => service.GetCharacteristicsAsync(BluetoothCacheMode.Uncached),
                     token,
                     timeoutSeconds: 5.0);
 
                 if (charsResult.Status != GattCommunicationStatus.Success)
                 {
-                    Logger.Log($"[Battery] 查詢 BatteryLevel 特徵碼失敗 ({charsResult.Status})");
+                    Logger.Log($"[Battery] 查詢 Battery 特徵碼失敗 ({charsResult.Status})");
                     return;
                 }
 
                 batteryChar = charsResult.Characteristics.FirstOrDefault(c => c.Uuid == BatteryLevelCharUuid);
+                powerStateChar = charsResult.Characteristics.FirstOrDefault(c => c.Uuid == BatteryPowerStateCharUuid);
+                levelStateChar = charsResult.Characteristics.FirstOrDefault(c => c.Uuid == BatteryLevelStateCharUuid);
                 if (batteryChar == null)
                 {
                     Logger.Log("[Battery] 找不到 BatteryLevel (0x2A19) 特徵碼");
                     return;
                 }
+
+                bool usbCharging = await IsIphoneUsbPluggedInAsync();
+                lock (_stateLock)
+                {
+                    if (_disposed || token.IsCancellationRequested) return;
+                    _usbChargingDetected = usbCharging;
+                }
+
+                async Task<GattCharacteristic?> InitOptionalStateCharAsync(GattCharacteristic? stateChar, string label)
+                {
+                    if (stateChar == null) return null;
+
+                    if (stateChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Read))
+                    {
+                        var stateRead = await RunBatteryGattStepAsync(
+                            $"讀取 {label}",
+                            () => stateChar.ReadValueAsync(BluetoothCacheMode.Uncached),
+                            token,
+                            timeoutSeconds: 4.0);
+                        if (stateRead.Status == GattCommunicationStatus.Success)
+                        {
+                            UpdateBatteryPowerStateFromBuffer(stateRead.Value, stateChar.Uuid, "Read");
+                        }
+                    }
+
+                    if (stateChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Notify))
+                    {
+                        stateChar.ValueChanged += BatteryStateChar_ValueChanged;
+                        var cccd = await RunBatteryGattStepAsync(
+                            $"{label} 通知訂閱",
+                            () => stateChar.WriteClientCharacteristicConfigurationDescriptorAsync(
+                                GattClientCharacteristicConfigurationDescriptorValue.Notify),
+                            token,
+                            timeoutSeconds: 4.0);
+                        if (cccd != GattCommunicationStatus.Success)
+                        {
+                            stateChar.ValueChanged -= BatteryStateChar_ValueChanged;
+                            return null;
+                        }
+                        return stateChar;
+                    }
+
+                    return null;
+                }
+
+                powerStateChar = await InitOptionalStateCharAsync(powerStateChar, "BatteryPowerState (0x2A1A)");
+                levelStateChar = await InitOptionalStateCharAsync(levelStateChar, "BatteryLevelState (0x2A1B)");
 
                 if (batteryChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Read))
                 {
@@ -3876,7 +4374,7 @@ namespace MediaController
 
                     if (readRes.Status == GattCommunicationStatus.Success)
                     {
-                        UpdateBatteryFromBuffer(readRes.Value, "Read");
+                        UpdateBatteryFromBuffer(readRes.Value, "Read", usbCharging);
                     }
                     else
                     {
@@ -3914,12 +4412,24 @@ namespace MediaController
                     {
                         _batteryChar.ValueChanged -= BatteryChar_ValueChanged;
                     }
+                    if (_batteryPowerStateChar != null)
+                    {
+                        _batteryPowerStateChar.ValueChanged -= BatteryStateChar_ValueChanged;
+                    }
+                    if (_batteryLevelStateChar != null)
+                    {
+                        _batteryLevelStateChar.ValueChanged -= BatteryStateChar_ValueChanged;
+                    }
                     _batteryService?.Dispose();
 
                     _batteryService = service;
                     _batteryChar = batteryChar;
+                    _batteryPowerStateChar = powerStateChar;
+                    _batteryLevelStateChar = levelStateChar;
                     service = null;
                     batteryChar = null;
+                    powerStateChar = null;
+                    levelStateChar = null;
                 }
             }
             catch (OperationCanceledException)
@@ -3940,6 +4450,14 @@ namespace MediaController
                 {
                     batteryChar.ValueChanged -= BatteryChar_ValueChanged;
                 }
+                if (powerStateChar != null)
+                {
+                    powerStateChar.ValueChanged -= BatteryStateChar_ValueChanged;
+                }
+                if (levelStateChar != null)
+                {
+                    levelStateChar.ValueChanged -= BatteryStateChar_ValueChanged;
+                }
                 service?.Dispose();
             }
         }
@@ -3956,19 +4474,133 @@ namespace MediaController
             }
         }
 
-        private void UpdateBatteryFromBuffer(IBuffer? buffer, string source)
+        private void BatteryStateChar_ValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
+        {
+            try
+            {
+                UpdateBatteryPowerStateFromBuffer(args.CharacteristicValue, sender.Uuid, "Notify");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Battery] 處理電源狀態通知異常: {ex.Message}");
+            }
+        }
+
+        private void UpdateBatteryPowerStateFromBuffer(IBuffer? buffer, Guid charUuid, string source)
+        {
+            if (buffer == null) return;
+            byte[] data = buffer.ToArray();
+            if (data.Length == 0) return;
+
+            byte powerByte = (charUuid == BatteryLevelStateCharUuid && data.Length >= 2) ? data[1] : data[0];
+            int chargeBits = (powerByte >> 4) & 0x03;
+
+            int? levelToEmit = null;
+            bool effectiveCharging = false;
+            bool shouldEmit = false;
+
+            lock (_stateLock)
+            {
+                bool prevCharging = GetEffectiveBatteryChargingLocked();
+                if (chargeBits == 2 || chargeBits == 3)
+                {
+                    _hasExplicitChargingState = true;
+                    _explicitIsCharging = (chargeBits == 3);
+                }
+                else
+                {
+                    _hasExplicitChargingState = false;
+                    _explicitIsCharging = false;
+                }
+
+                effectiveCharging = GetEffectiveBatteryChargingLocked();
+                if (_batteryLevel.HasValue && (prevCharging != effectiveCharging || string.Equals(source, "Read", StringComparison.Ordinal)))
+                {
+                    levelToEmit = _batteryLevel.Value;
+                    shouldEmit = true;
+                }
+            }
+
+            Logger.Log($"[Battery] 電源狀態 ({source}): Raw=0x{powerByte:X2}, ChargeBits={chargeBits}, Charging={effectiveCharging}");
+            if (shouldEmit && levelToEmit.HasValue)
+            {
+                RaiseBatteryUpdated(levelToEmit, effectiveCharging);
+            }
+        }
+
+        private void UpdateBatteryFromBuffer(IBuffer? buffer, string source, bool? usbChargingOverride = null)
         {
             if (buffer == null) return;
             byte[] data = buffer.ToArray();
             if (data.Length == 0) return;
 
             int level = Math.Clamp((int)data[0], 0, 100);
+            bool shouldEmit;
+            bool effectiveCharging;
             lock (_stateLock)
             {
+                int? prevLevel = _batteryLevel;
+                bool prevCharging = GetEffectiveBatteryChargingLocked();
+
+                if (usbChargingOverride.HasValue)
+                {
+                    _usbChargingDetected = usbChargingOverride.Value;
+                }
+
+                if (prevLevel.HasValue)
+                {
+                    if (level > prevLevel.Value)
+                    {
+                        _inferredBleCharging = true;
+                        _lastBatteryRiseUtc = DateTime.UtcNow;
+                    }
+                    else if (level < prevLevel.Value)
+                    {
+                        _inferredBleCharging = false;
+                    }
+                    else if (_inferredBleCharging &&
+                             level < 99 &&
+                             (DateTime.UtcNow - _lastBatteryRiseUtc) > TimeSpan.FromMinutes(15))
+                    {
+                        _inferredBleCharging = false;
+                    }
+                }
+
                 _batteryLevel = level;
+                effectiveCharging = GetEffectiveBatteryChargingLocked();
+                shouldEmit = (prevLevel != level) ||
+                             (prevCharging != effectiveCharging) ||
+                             string.Equals(source, "Read", StringComparison.Ordinal);
             }
-            Logger.Log($"[Battery] 手機電量 ({source}): {level}%");
-            OnBatteryUpdated?.Invoke(this, level);
+
+            Logger.Log($"[Battery] 手機電量 ({source}): {level}% (Charging={effectiveCharging})");
+            if (shouldEmit)
+            {
+                RaiseBatteryUpdated(level, effectiveCharging);
+            }
+        }
+
+        private void UpdateUsbChargingStateOnly(bool usbCharging)
+        {
+            int? levelToEmit = null;
+            bool effectiveCharging = false;
+            bool shouldEmit = false;
+            lock (_stateLock)
+            {
+                bool prevCharging = GetEffectiveBatteryChargingLocked();
+                _usbChargingDetected = usbCharging;
+                effectiveCharging = GetEffectiveBatteryChargingLocked();
+                if (_batteryLevel.HasValue && prevCharging != effectiveCharging)
+                {
+                    levelToEmit = _batteryLevel.Value;
+                    shouldEmit = true;
+                }
+            }
+
+            if (shouldEmit && levelToEmit.HasValue)
+            {
+                RaiseBatteryUpdated(levelToEmit, effectiveCharging);
+            }
         }
 
         public async Task RefreshBatteryAsync()
@@ -3982,6 +4614,9 @@ namespace MediaController
                 lifetimeToken = _connectionLifetime.Token;
             }
 
+            bool usbCharging = await IsIphoneUsbPluggedInAsync();
+            if (_disposed || lifetimeToken.IsCancellationRequested) return;
+
             bool entered = false;
             try
             {
@@ -3989,30 +4624,62 @@ namespace MediaController
                 entered = true;
 
                 GattCharacteristic? batteryChar;
+                GattCharacteristic? powerStateChar;
+                GattCharacteristic? levelStateChar;
                 CancellationToken activeToken;
                 lock (_stateLock)
                 {
                     batteryChar = _batteryChar;
+                    powerStateChar = _batteryPowerStateChar;
+                    levelStateChar = _batteryLevelStateChar;
                     activeToken = _connectionLifetime.Token;
                 }
 
-                if (_disposed ||
-                    activeToken.IsCancellationRequested ||
-                    batteryChar == null ||
-                    !batteryChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Read))
+                if (_disposed || activeToken.IsCancellationRequested)
                 {
                     return;
                 }
 
-                var res = await GattStepAsync(
-                    "輪詢手機電量",
-                    () => batteryChar.ReadValueAsync(BluetoothCacheMode.Uncached),
-                    activeToken,
-                    timeoutSeconds: 4.0);
-                if (res.Status == GattCommunicationStatus.Success)
+                if (powerStateChar != null && powerStateChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Read))
                 {
-                    UpdateBatteryFromBuffer(res.Value, "Poll");
+                    var stateRes = await GattStepAsync(
+                        "輪詢 BatteryPowerState",
+                        () => powerStateChar.ReadValueAsync(BluetoothCacheMode.Uncached),
+                        activeToken,
+                        timeoutSeconds: 4.0);
+                    if (stateRes.Status == GattCommunicationStatus.Success)
+                    {
+                        UpdateBatteryPowerStateFromBuffer(stateRes.Value, powerStateChar.Uuid, "Poll");
+                    }
                 }
+                else if (levelStateChar != null && levelStateChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Read))
+                {
+                    var stateRes = await GattStepAsync(
+                        "輪詢 BatteryLevelState",
+                        () => levelStateChar.ReadValueAsync(BluetoothCacheMode.Uncached),
+                        activeToken,
+                        timeoutSeconds: 4.0);
+                    if (stateRes.Status == GattCommunicationStatus.Success)
+                    {
+                        UpdateBatteryPowerStateFromBuffer(stateRes.Value, levelStateChar.Uuid, "Poll");
+                    }
+                }
+
+                if (batteryChar != null && batteryChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Read))
+                {
+                    var res = await GattStepAsync(
+                        "輪詢手機電量",
+                        () => batteryChar.ReadValueAsync(BluetoothCacheMode.Uncached),
+                        activeToken,
+                        timeoutSeconds: 4.0);
+                    if (res.Status == GattCommunicationStatus.Success)
+                    {
+                        UpdateBatteryFromBuffer(res.Value, "Poll", usbCharging);
+                        return;
+                    }
+                }
+
+                UpdateUsbChargingStateOnly(usbCharging);
             }
             catch (OperationCanceledException) when (lifetimeToken.IsCancellationRequested)
             {
@@ -4023,6 +4690,7 @@ namespace MediaController
             catch (Exception ex)
             {
                 Logger.Log($"[Battery] 輪詢電量異常: {ex.Message}");
+                UpdateUsbChargingStateOnly(usbCharging);
             }
             finally
             {

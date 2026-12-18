@@ -55,7 +55,7 @@ namespace MediaController
         public event EventHandler<MediaInfoEventArgs>? MediaInfoUpdated;
         public event EventHandler<bool>? PlaybackStateUpdated;
         public event EventHandler<string>? StatusUpdated;
-        public event EventHandler<int?>? BatteryLevelUpdated;
+        public event EventHandler<BleBatteryInfoEventArgs>? BatteryLevelUpdated;
 
         public bool IsAmsConnected => _btManager.IsAmsConnected;
         public bool HasActiveMedia => _btManager.IsAmsConnected || _activeSession != null;
@@ -65,7 +65,7 @@ namespace MediaController
             // 1. 綁定藍芽裝置管理器事件
             _btManager.OnStatusMessage += (s, msg) => StatusUpdated?.Invoke(this, msg);
             _btManager.OnMediaUpdated += BtManager_OnMediaUpdated;
-            _btManager.OnBatteryUpdated += (s, level) => BatteryLevelUpdated?.Invoke(this, level);
+            _btManager.OnBatteryUpdated += (s, info) => BatteryLevelUpdated?.Invoke(this, info);
             _btManager.OnAmsConnectionChanged += BtManager_OnAmsConnectionChanged;
 
             // 啟動已配對裝置掃描與連線 (在背景執行不阻塞 UI)
@@ -168,14 +168,27 @@ namespace MediaController
                     }
 
                     _latestBleMediaInfo = e;
-                    string trackKey = $"{e.Title}\n{e.Artist}";
-                    trackChanged = !string.Equals(_artworkTrackKey, trackKey, StringComparison.Ordinal);
+                    bool hasValidTitle = !string.IsNullOrWhiteSpace(e.Title) &&
+                                         !string.Equals(e.Title, "未知曲目", StringComparison.Ordinal);
 
-                    if (trackChanged)
+                    if (!hasValidTitle)
                     {
-                        _artworkTrackKey = trackKey;
+                        trackChanged = false;
+                        _artworkTrackKey = "";
                         _currentBleArtwork = null;
                         _artworkRequestVersion++;
+                    }
+                    else
+                    {
+                        string trackKey = $"{e.Title}\n{e.Artist}";
+                        trackChanged = !string.Equals(_artworkTrackKey, trackKey, StringComparison.Ordinal);
+
+                        if (trackChanged)
+                        {
+                            _artworkTrackKey = trackKey;
+                            _currentBleArtwork = null;
+                            _artworkRequestVersion++;
+                        }
                     }
 
                     requestVersion = _artworkRequestVersion;
