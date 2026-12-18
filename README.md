@@ -3,6 +3,8 @@
 **Windows 藍芽媒體控制器**。
 免安裝、隨插即用單一執行檔（Self-contained `.exe`），支援 iPhone 藍芽媒體資訊抓取（歌名、歌手、專輯封面）與背景全域快捷鍵盲操切歌。
 
+📥 **永久最新版下載連結**：https://github.com/dusts916/win-bt-media-controller/releases/latest/download/MediaController.exe
+
 ---
 
 ## ✨ 功能亮點

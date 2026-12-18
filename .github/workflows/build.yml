@@ -6,6 +6,9 @@ on:
     tags: [ "v*" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -37,10 +40,44 @@ jobs:
           name: MediaController-Windows-x64
           path: ./publish/MediaController.exe
 
-      - name: Create GitHub Release (on Tag)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Compute Release Info
+        id: relinfo
+        shell: pwsh
+        run: |
+          $short = "${{ github.sha }}".Substring(0, 7)
+          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $tag = "build-${{ github.run_number }}"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "name=$tag ($short)" >> $env:GITHUB_OUTPUT
+
+      - name: Create GitHub Release (latest)
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.relinfo.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.relinfo.outputs.name }}
           files: ./publish/MediaController.exe
+          make_latest: "true"
+          prerelease: false
+          generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cleanup Old Releases (keep newest 10)
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_TAG: ${{ steps.relinfo.outputs.tag }}
+        run: |
+          $releases = gh release list --limit 200 --json tagName,createdAt | ConvertFrom-Json |
+            Sort-Object { [datetime]$_.createdAt } -Descending
+          $old = @($releases | Select-Object -Skip 10 | Where-Object { $_.tagName -ne $env:CURRENT_TAG })
+          foreach ($r in $old) {
+            Write-Host "Deleting old release $($r.tagName)"
+            gh release delete $r.tagName --cleanup-tag --yes
+          }
